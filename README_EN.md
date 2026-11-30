@@ -88,6 +88,9 @@ write_rgb("out.png", photo_filter.to_uint8(f.apply(photo)))
 
 Per-channel `lf_gain` modulates illumination (the color of the light), while `hf_gain` modulates reflectance (fine detail), in accordance with the model `I = E·R`: in the logarithmic domain, low frequencies correspond to `E` and high frequencies to `R`.
 
+Colder: `(0.99, 1.0, 1.01)`. Warmer: `(1.01, 1.0, 0.99)`.  
+`make_colder(image, strength=0.01)` / `make_warmer(image, strength=0.01)` — wrappers with `strength >= 0` check.
+
 Channels are processed sequentially or in parallel (pool of three processes):
 
 ```python
@@ -99,6 +102,39 @@ f.apply(photo)                   # None — auto from 128×128 px per channel
 Results are **bit-identical**. By default the output uses the fast path
 (`exp2` in float64 with an exact mpfr fallback); `use_mpfr=True` keeps the
 whole channel pipeline in MPFR — the same path as in `"ycbcr"`/`"rct"`.
+
+### White balance (`processing.py`)
+
+Functions `white_balance`, `white_balance_gains`
+adjust low-frequency gains using a ROI of neutral material
+(white paper, gray card) or the whole frame (automatic mode).
+
+```python
+import numpy as np
+from processing import white_balance, white_balance_gains, gray_world
+from photo import read_rgb, photo_filter
+
+photo = read_rgb("examples/white_paper.png")
+
+# WB by known ROI: white sheet = brightest 60% of the frame
+gray = photo.mean(axis=2)
+mask = gray >= np.percentile(gray, 40)
+out = white_balance(photo, mask=mask, d0=30.0)
+
+# Auto-WB: no scene knowledge, same information volume as gray-world
+out_auto = white_balance(photo, mask=None, d0=30.0)
+
+# Gains only (no filter pass)
+gains = white_balance_gains(photo, mask)
+```
+
+**The `mask` parameter — ROI of neutral material:**
+
+| `mask` | Behavior | When to use |
+|---|---|---|
+| `None` | Whole frame (auto-mode) | Arbitrary photo, no scene knowledge |
+| `bool(n, m)` | Specified pixels are treated as neutral | White sheet / gray card in the photo |
+
 
 #### Luma modes: YCbCr and RCT
 

@@ -21,11 +21,12 @@ LANGS = {
                  "гомоморфной фильтрации",
         "main": ("main.py", "синтетические сцены\n(I = E·R)"),
         "tests": ("tests/test_all.py",
-                  "144 теста инвариантов;\nsynthetic_images.py —\n"
+                  "156 теста инвариантов;\nsynthetic_images.py —\n"
                   "сцены для тестов"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
-                                        "make_colder, make_warmer"),
+                                        "make_colder, make_warmer,\n"
+                                        "white_balance"),
         "bw_example": ("examples/bw_image.py", "ЧБ: pic1.png →\n"
                                                "pic1_processed.png"),
         "color_example": ("examples/color_image*.py",
@@ -82,11 +83,12 @@ LANGS = {
                  "homomorphic image filtering",
         "main": ("main.py", "synthetic scenes\n(I = E·R)"),
         "tests": ("tests/test_all.py",
-                  "144 invariant tests;\nsynthetic_images.py —\n"
+                  "156 invariant tests;\nsynthetic_images.py —\n"
                   "scene generators"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
-                                        "make_colder, make_warmer"),
+                                        "make_colder, makeы_warmer,\n"
+                                        "white_balance"),
         "bw_example": ("examples/bw_image.py", "BW: pic1.png →\n"
                                                "pic1_processed.png"),
         "color_example": ("examples/color_image*.py",

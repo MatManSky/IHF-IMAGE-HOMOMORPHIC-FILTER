@@ -94,6 +94,8 @@ write_rgb("out.png", photo_filter.to_uint8(f.apply(photo)))
 в логарифмах низкие частоты — это `E`, высокие — `R`.  
 
 «Холоднее» (colder): `(0.99, 1.0, 1.01)`.  
+«Теплее» (warmer): `(1.01, 1.0, 0.99)`.  
+`make_colder(image, strength=0.01)` / `make_warmer(image, strength=0.01)` — обёртки с проверкой `strength >= 0`.
 
 Каналы считаются последовательно или параллельно (пул из трёх процессов):
 
@@ -106,6 +108,39 @@ f.apply(photo)                   # None — автоматически от 128�
 Результаты **побитово совпадают**. По умолчанию выход считается быстрым
 путём (`exp2` в float64 с точным mpfr fallback); `use_mpfr=True` держит
 весь тракт канала в MPFR — тот же путь, что в `"ycbcr"`/`"rct"`.
+
+### Баланс белого (`processing.py`)
+
+Функции `white_balance`, `white_balance_gains`
+подбирают усиления НЧ по ROI нейтрального материала
+(белый лист, серая карта) или по всему кадру (автоматический режим).
+
+```python
+import numpy as np
+from processing import white_balance, white_balance_gains, gray_world
+from photo import read_rgb, photo_filter
+
+photo = read_rgb("examples/white_paper.png")
+
+# WB по известному ROI: белый лист = brightest 60% кадра
+gray = photo.mean(axis=2)
+mask = gray >= np.percentile(gray, 40)
+out = white_balance(photo, mask=mask, d0=30.0)
+
+# Авто-WB: без знания сцены, тот же объём информации, что у gray-world
+out_auto = white_balance(photo, mask=None, d0=30.0)
+
+# Только усиления (без прогона фильтра)
+gains = white_balance_gains(photo, mask)
+```
+
+**Параметр `mask` — ROI нейтрального материала:**
+
+| `mask` | Поведение | Когда использовать |
+|---|---|---|
+| `None` | Весь кадр (авто-режим) | Произвольное фото, без знания сцены |
+| `bool(n, m)` | Указанные пикселы считаются нейтральными | Белый лист / серая карта на фото |
+
 
 #### Обработка по яркости: YCbCr и RCT
 

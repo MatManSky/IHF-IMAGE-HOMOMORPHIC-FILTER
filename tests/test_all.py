@@ -952,6 +952,148 @@ def test_temperature_rejects_bad_strength_and_shape():
         "серый кадр принят цветной функцией"
 
 
+# Баланс белого
+
+def _wb_frame() -> np.ndarray:
+    """Синтетика 48×48: тёплый фон, лист с радиальным градиентом."""
+    n, m = 48, 48
+    yy, xx = np.mgrid[0:n, 0:m]
+    radial = (0.08 * np.sin(2 * np.pi * xx / m) +
+              0.06 * np.cos(2 * np.pi * yy / n))
+    frame = np.ones((n, m, 3), dtype=np.float64) * np.array([1.0, 0.5, 0.35])
+    mask = np.zeros((n, m), dtype=bool)
+    mask[12:n - 12, 12:m - 12] = True
+    for k, base in enumerate((0.55, 0.57, 0.53)):
+        frame[12:n - 12, 12:m - 12, k] = base + radial[12:n - 12, 12:m - 12]
+    return np.clip(frame * 255.0 + 0.5, 0, 255).astype(np.int64), mask
+
+
+def _channel_spread(img, mask):
+    """Макс std log2 по каналам на пиксель, затем max по маске."""
+    lg = np.log2(np.maximum(np.asarray(img, np.float64), 1.0))
+    return float(lg[mask].std(axis=1).max())
+
+
+def test_wb_gains_match_1_white_point():
+    """WB gains = 1 / white_point по формуле mean(L_k) / L_k."""
+    img, mask = _wb_frame()
+    gains = processing.white_balance_gains(img, mask)
+    lg = np.log2(np.maximum(img, 1.0))
+    lk = [lg[..., k][mask].mean() for k in range(3)]
+    expected = np.mean(lk) / np.array(lk)
+    assert np.allclose(gains, expected, atol=1e-10), \
+        "WB gains не совпадают с 1/white_point"
+
+
+def test_wb_gains_reject_wrong_shape():
+    """white_balance_gains бросает ValueError при неверной форме."""
+    gray = np.ones((48, 48), dtype=np.int64)
+    assert _raises(ValueError, processing.white_balance_gains, gray), \
+        "серый кадр принят как цветной"
+    rgba = np.ones((48, 48, 4), dtype=np.int64)
+    assert _raises(ValueError, processing.white_balance_gains, rgba), \
+        "RGBA кадр принят"
+
+
+def test_wb_reduces_channel_spread_on_masked_roi():
+    """WB по маске снижает разброс каналов на ROI более чем в 3 раза."""
+    img, mask = _wb_frame()
+    sp_orig = _channel_spread(img, mask)
+    out = processing.white_balance(img, mask, d0=8.0)
+    sp_out = _channel_spread(out, mask)
+    assert sp_orig > 0.01, "синтетика слишком нейтральна"
+    assert sp_out < sp_orig * 0.3, \
+        f"WB не снизил spread более чем в 3 раза: {sp_orig:.4f} → {sp_out:.5f}"
+
+
+def test_wb_uniform_compression():
+    """uniform=0.6 сжимает std log2 LF минимум на 30%."""
+    img, mask = _wb_frame()
+    stds = {}
+    for u in (1.0, 0.9, 0.75, 0.6):
+        e = processing.white_balance(img, mask, uniform=u, hf_gain=0.0, d0=8.0)
+        lg = np.log2(np.maximum(np.asarray(e, np.float64), 1.0)).mean(axis=2)
+        stds[u] = float(lg[mask].std())
+    assert stds[0.6] < stds[1.0] * 0.7, \
+        f"uniform=0.6 не сжал std: {stds[0.6]:.5f} vs {stds[1.0]:.5f}"
+    assert stds[0.9] < stds[1.0] * 1.1, \
+        f"uniform=0.9 не сжал std: {stds[0.9]:.5f} vs {stds[1.0]:.5f}"
+
+
+def test_wb_preserves_detail_contrast():
+    """WB масштабирует E, но не трогает R-компоненту (детали)."""
+    from filter import homomorphic_filter
+    img, mask = _wb_frame()
+    f = homomorphic_filter(lf_gain=0.0, hf_gain=1.0, d0=16.0)
+    r_orig = np.stack([f.apply(img[..., k], as_float=True) for k in range(3)])
+    out = processing.white_balance(img, mask, d0=8.0)
+    r_wb = np.stack([f.apply(out[..., k], as_float=True) for k in range(3)])
+    rel_diff = np.abs(r_wb - r_orig) / np.maximum(r_orig, 1e-9)
+    assert rel_diff.max() < 0.01, \
+        "WB изменил R-составляющую (детали материала)"
+
+
+def test_wb_idempotent():
+    """Повторный WB на уже скорректированном кадре даёт gains ≈ 1."""
+    img, mask = _wb_frame()
+    out = processing.white_balance(img, mask, d0=8.0)
+    g2 = processing.white_balance_gains(out, mask)
+    assert np.allclose(g2, 1.0, atol=0.001), \
+        f"WB не идемпотентен: {g2}"
+
+
+def test_gray_world_on_colorful_bg_worse_than_wb_on_mask():
+    """На кадре с цветным фоном WB по маске лучше GW по всему кадру."""
+    img, mask = _wb_frame()
+    sp_wb = _channel_spread(processing.white_balance(img, mask, d0=8.0), mask)
+    sp_gw = _channel_spread(processing.gray_world(img), mask)
+    assert sp_wb < sp_gw * 0.3, \
+        f"WB spread={sp_wb:.5f} не лучше GW spread={sp_gw:.4f}"
+
+
+def test_neutral_frame_yields_unit_gains():
+    """Серый кадр → единичные WB gains."""
+    neutral = np.ones((24, 24, 3), dtype=np.int64) * 128
+    gains = processing.white_balance_gains(neutral)
+    assert np.allclose(gains, 1.0, atol=1e-6), \
+        f"нейтральный кадр дал gains {gains}"
+
+
+def test_wb_returns_int64():
+    """white_balance возвращает int64 для to_uint8."""
+    img, mask = _wb_frame()
+    out = processing.white_balance(img, mask, d0=8.0)
+    assert out.dtype == np.int64, f"ожидается int64, получен {out.dtype}"
+
+
+def test_gray_world_gains_shape():
+    """gray_world_gains возвращает кортеж из 3 float."""
+    img, mask = _wb_frame()
+    gains = processing.gray_world_gains(img, mask)
+    assert isinstance(gains, tuple) and len(gains) == 3, \
+        f"ожидается кортеж из 3, получен {type(gains)}"
+    assert all(isinstance(g, (float, np.floating)) for g in gains), \
+        "gains не float"
+
+
+def test_gray_world_preserves_alpha():
+    """gray_world не меняет альфа-канал."""
+    rgba = np.ones((32, 32, 4), dtype=np.int64)
+    rgba[..., :3] = 200  # R,G,B
+    rgba[..., 3] = 128   # alpha
+    out = processing.gray_world(rgba)
+    assert np.array_equal(out[..., 3], rgba[..., 3]), \
+        "gray_world изменил альфа-канал"
+
+
+def test_wb_error_on_empty_mask():
+    """white_balance_gains бросает ValueError на пустой маске."""
+    img, _ = _wb_frame()
+    empty = np.zeros((48, 48), dtype=bool)
+    assert _raises(ValueError, processing.white_balance_gains, img, empty), \
+        "пустая маска не вызвала ValueError"
+
+
 # Шумоподавление и яркость цвета
 
 STEP = 32  # сторона кадра со ступенькой яркости

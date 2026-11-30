@@ -112,7 +112,9 @@ def check_api() -> None:
                 "photo_filter", "bilateral", "denoise"],
         color_filter: ["color_homomorphic_filter", "CHANNELS",
                        "rgb_to_ycbcr", "ycbcr_to_rgb"],
-        processing: ["temperature_gains", "make_colder", "make_warmer"],
+        processing: ["temperature_gains", "make_colder", "make_warmer",
+                     "white_balance", "gray_world",
+                     "white_balance_gains", "gray_world_gains"],
         filtration: ["DEFAULT_LF_FILTER", "D0_DEFAULT"],
         ihf_filter: ["homomorphic_filter", "MIN_VALUE"],
     }
