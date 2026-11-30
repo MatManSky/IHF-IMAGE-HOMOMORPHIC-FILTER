@@ -37,10 +37,6 @@ docs = ["matplotlib>=3.5"]
 
 [project.urls]
 Homepage = "https://github.com/MatManSky/IHF-IMAGE-HOMOMORPHIC-FILTER"
-Repository = "https://github.com/MatManSky/IHF-IMAGE-HOMOMORPHIC-FILTER"
-
-# [project.scripts]
-# ihf = "ihf.cli:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "ihf._version.__version__"}
