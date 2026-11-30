@@ -1,28 +1,37 @@
-[build-system]
-requires = ["setuptools>=61"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "ihf"
-description = "IHF — гомоморфная фильтрация изображений (MPFR 256 бит)"
+description = "IHF — IMAGE-HOMOMORPHIC-FILTER (MPFR 256 bit)"
 readme = {file = "README.md", content-type = "text/markdown"}
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 dynamic = ["version"]
-authors = [{name = "MatManSky"}]
+
+authors = [
+    {name = "MatManSky", email = "matmansky@yandex.ru"}
+]
 dependencies = [
     "numpy>=2.0",
     "gmpy2>=2.2.0",
     "Pillow>=10.0",
 ]
 
-[project.optional-dependencies]
-docs = ["matplotlib"]
-test = ["pytest", "flake8"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
 
 [project.urls]
-Homepage = "https://github.com/ramazan-2000/ihf"
+
+Homepage = "https://github.com/MatManSky/IHF-IMAGE-HOMOMORPHIC-FILTER"
+Repository = "https://github.com/MatManSky/IHF-IMAGE-HOMOMORPHIC-FILTER"
 
 [tool.setuptools.dynamic]
 version = {attr = "ihf._version.__version__"}
