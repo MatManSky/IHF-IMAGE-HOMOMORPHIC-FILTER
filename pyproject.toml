@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ihf"
 description = "IHF — IMAGE-HOMOMORPHIC-FILTER (MPFR 256 bit)"
@@ -19,7 +23,6 @@ dependencies = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -28,10 +31,17 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Image Processing",
 ]
 
-[project.urls]
+[project.optional-dependencies]
+test = ["pytest>=8.0", "flake8>=7.0"]
+docs = ["matplotlib>=3.5"]
 
+[project.urls]
 Homepage = "https://github.com/MatManSky/IHF-IMAGE-HOMOMORPHIC-FILTER"
 Repository = "https://github.com/MatManSky/IHF-IMAGE-HOMOMORPHIC-FILTER"
+
+# Точку входа CLI добавим вместе с самим CLI:
+# [project.scripts]
+# ihf = "ihf.cli:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "ihf._version.__version__"}
