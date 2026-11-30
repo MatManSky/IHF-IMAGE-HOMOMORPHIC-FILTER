@@ -27,7 +27,8 @@
 import numpy as np
 import gmpy2
 from gmpy2 import mpfr, mpc # mpc — это mpfr для комплексных чисел
-import filtration
+
+from . import filtration
 
 # Точность: 256 бит ~ 80 десятичных знаков
 _PRECISION_BITS = 256

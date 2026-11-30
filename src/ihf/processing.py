@@ -14,9 +14,9 @@ I = E·R -> log2 -> БПФ -> НЧ·lf_gain + ВЧ·hf_gain -> ОБПФ -> exp2
 
 import numpy as np
 
-import filtration
-from color_filter import CHANNELS, color_homomorphic_filter
-from filter import MIN_VALUE
+from . import filtration
+from .color_filter import CHANNELS, color_homomorphic_filter
+from .filter import MIN_VALUE
 
 
 def temperature_gains(temperature: float) -> tuple:

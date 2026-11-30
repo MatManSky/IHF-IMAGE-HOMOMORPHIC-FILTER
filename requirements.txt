@@ -1,6 +1,6 @@
-# IHF — Image Homomorphic Filter
+# IHF — Image Homomorphic Filter (runtime)
 # Python >= 3.10
+# Для разработки: pip install -e ".[test,docs]"
 numpy>=2.0
 gmpy2>=2.2.0
 Pillow>=10.0
-matplotlib # Для документации

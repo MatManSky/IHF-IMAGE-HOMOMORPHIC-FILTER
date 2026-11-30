@@ -19,14 +19,13 @@ LANGS = {
     "ru": {
         "title": "IHF — архитектура программного комплекса "
                  "гомоморфной фильтрации",
-        "main": ("main.py", "синтетические сцены\n(I = E·R)"),
         "tests": ("tests/test_all.py",
                   "156 теста инвариантов;\nsynthetic_images.py —\n"
                   "сцены для тестов"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
                                         "make_colder, make_warmer,\n"
-                                        "white_balance"),
+                                        "white_balance, gray_world, gains"),
         "bw_example": ("examples/bw_image.py", "ЧБ: pic1.png →\n"
                                                "pic1_processed.png"),
         "color_example": ("examples/color_image*.py",
@@ -81,13 +80,12 @@ LANGS = {
     "en": {
         "title": "IHF — software architecture for "
                  "homomorphic image filtering",
-        "main": ("main.py", "synthetic scenes\n(I = E·R)"),
         "tests": ("tests/test_all.py",
                   "156 invariant tests;\nsynthetic_images.py —\n"
                   "scene generators"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
-                                        "make_colder, makeы_warmer,\n"
+                                        "make_colder, make_warmer,\n"
                                         "white_balance"),
         "bw_example": ("examples/bw_image.py", "BW: pic1.png →\n"
                                                "pic1_processed.png"),
@@ -211,7 +209,6 @@ def _render(lang: str, fig, ax) -> None:
 
     # Верхний ряд
     y0 = 9.7
-    draw_box(2.7, y0, *L["main"])
     draw_box(6.7, y0, *L["tests"])
     draw_box(10.4, y0, *L["processing"], w=2.8, h=1.6)
     draw_box(14.3, y0, *L["bw_example"], w=3.8)
@@ -239,14 +236,13 @@ def _render(lang: str, fig, ax) -> None:
              body_dy=0.12)
 
     # Зависимости
-    arrow(2.7, y1 + 0.8, 2.7, y0 - 0.7)
-    arrow(7.4, y1 + 0.8, 4.0, y0 - 0.7)
+    arrow(4.4, y1 + 0.8, 5.0, y0 - 0.7)
+    arrow(7.4, y1 + 0.8, 6.7, y0 - 0.7)
     arrow(9.2, y1 + 0.8, 9.6, y0 - 0.8)
     arrow(14.2, y1 + 0.9, 14.5, y0 - 0.7)
     arrow(15.6, y1 + 0.9, 17.4, y0 - 0.7)
     route([(11.3, y0 + 0.8), (11.3, 10.75),
            (18.5, 10.75), (18.5, y0 + 0.7)])
-    route([(3.0, y2), (0.5, y2), (0.5, y0), (1.0, y0)])
     route([(11.6, TOP2), (11.6, 8.55),
            (12.8, 8.55), (12.8, y0 - 0.7)])
     arrow(8.6, TOP2, 8.6, y1 - 0.8)

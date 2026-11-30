@@ -25,7 +25,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 _OUT_BW = Path(__file__).with_name("photo_schema_bw.png")
 _OUT_COLOR = Path(__file__).with_name("photo_schema_color.png")
@@ -101,12 +101,11 @@ def check_api() -> None:
     # Проверить, что обе схемы соответствуют коду
     import numpy as np
 
-    import color_filter
-    import filtration
-    import filter as ihf_filter
-    import photo
-    import processing
-
+    import ihf.color_filter as color_filter
+    import ihf.filtration as filtration
+    import ihf.filter as ihf_filter
+    import ihf.photo as photo
+    import ihf.processing as processing
     needed = {
         photo: ["read_gray", "write_gray", "read_rgb", "write_rgb",
                 "photo_filter", "bilateral", "denoise"],

@@ -20,11 +20,11 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from photo import photo_filter, read_rgb, write_rgb, denoise
-from color_filter import color_homomorphic_filter
-from processing import balance
+from ihf.photo import photo_filter, read_rgb, write_rgb, denoise
+from ihf.color_filter import color_homomorphic_filter
+from ihf.processing import balance
 
 SRC_PATH = Path(__file__).with_name("pic3_small.png")
 DST_PATH = Path(__file__).with_name("pic3_small_ycbcr.png")

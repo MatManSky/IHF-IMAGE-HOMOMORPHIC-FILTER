@@ -1,4 +1,4 @@
-"""
+﻿"""
 Гомоморфный фильтр для цветных изображений.
 
 Кадр (n, m, 3) — RGB: три канала фильтруются независимо; (n, m, 4) —
@@ -41,8 +41,8 @@ from gmpy2 import mpfr
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
-import filtration
-from filter import homomorphic_filter
+from . import filtration
+from .filter import homomorphic_filter
 
 # Число цветовых каналов (RGB); альфа идёт четвёртым каналом
 CHANNELS = 3
@@ -269,7 +269,7 @@ class color_homomorphic_filter:
         """
         # photo.py импортирует этот модуль, поэтому импорт внутри метода:
         # так нет циклической зависимости, а константы остаются одни
-        from photo import DENOISE_PLACES
+        from .photo import DENOISE_PLACES
 
         if mode not in _COLOR_MODES:
             raise ValueError(
@@ -411,7 +411,7 @@ class color_homomorphic_filter:
         Преобразует к float64, применяет photo.bilateral, возвращает
         mpfr-список той же формы.
         """
-        from photo import bilateral
+        from .photo import bilateral
 
         float_arr = np.array(
             [[float(v) for v in line] for line in y_matrix],

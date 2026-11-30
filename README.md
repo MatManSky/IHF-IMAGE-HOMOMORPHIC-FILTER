@@ -1,10 +1,12 @@
-# IHF-IMAGE-HOMOMORPHIC-FILTER
+﻿# IHF-IMAGE-HOMOMORPHIC-FILTER
 
 **Русский** / [English](README_EN.md)
 
 ## Гомоморфная фильтрация изображений в арифметике произвольной точности
 
-**Версия:** 0.95
+**Версия:** `python -c "import ihf; print(ihf.__version__)"`
+
+**Установка:** `pip install -e .` (подробнее — [INSTALL.md](INSTALL.md))
 
 **Базовая модель:** `I = E·R` → `log₂` → F → разделение спектра на НЧ и ВЧ → обработка частей → соединение → F^-1 → `exp₂` → округление.
 
@@ -34,7 +36,7 @@ pip install -r requirements.txt
 Запуск:
 
 ```bash
-python main.py                      # тесты фильтра
+python -m pytest tests -q           # 156 тестов
 python examples/bw_image.py         # Фотография в оттенках серого
 python examples/color_image_ycbcr.py # цветная фотография (по яркости)
 python examples/color_image.py      # цветная фотография (по цвету)
@@ -45,8 +47,8 @@ python examples/color_image.py      # цветная фотография (по 
 ### Матрица синтетического изображения
 
 ```python
-from image import create_image
-from filter import homomorphic_filter
+from ihf.image import create_image
+from ihf.filter import homomorphic_filter
 
 # E — освещённость (int 1..255), R — коэффициент отражения (float (R_MIN, 1]), I = E*R
 e, r, i = create_image("const", "chess", 64, 64)
@@ -59,7 +61,7 @@ filtered = f.apply(i)
 ### Фотография в оттенках серого
 
 ```python
-from photo import photo_filter, read_gray, write_gray
+from ihf.photo import photo_filter, read_gray, write_gray
 
 photo = read_gray("examples/pic1.png")               # float64 (n, m), значения > 0
 f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0) # pad="reflect" по умолчанию
@@ -79,8 +81,8 @@ write_gray("out.png", f.to_uint8(f.apply(photo)))
 #### Поканальный RGB
 
 ```python
-from photo import photo_filter, read_rgb, write_rgb
-from color_filter import color_homomorphic_filter
+from ihf.photo import photo_filter, read_rgb, write_rgb
+from ihf.color_filter import color_homomorphic_filter
 
 photo = read_rgb("examples/pic3_small.png")  # float64 (n, m, 3 или 4), RGB или RGBA
 
@@ -117,8 +119,8 @@ f.apply(photo)                   # None — автоматически от 128�
 
 ```python
 import numpy as np
-from processing import white_balance, white_balance_gains, gray_world
-from photo import read_rgb, photo_filter
+from ihf.processing import white_balance, white_balance_gains, gray_world
+from ihf.photo import read_rgb, photo_filter
 
 photo = read_rgb("examples/white_paper.png")
 
@@ -148,8 +150,8 @@ gains = white_balance_gains(photo, mask)
 яркости).
 
 ```python
-from photo import photo_filter, read_rgb, write_rgb
-from color_filter import color_homomorphic_filter
+from ihf.photo import photo_filter, read_rgb, write_rgb
+from ihf.color_filter import color_homomorphic_filter
 
 photo = read_rgb("examples/pic3_small.png")
 
@@ -201,7 +203,7 @@ photo_filter.to_uint8(filtered, output="percentile_ycbcr")  # по яркост�
 **1. Отдельной функцией после вывода** — обрабатывается готовый кадр:
 
 ```python
-from photo import photo_filter, denoise, read_gray, write_gray
+from ihf.photo import photo_filter, denoise, read_gray, write_gray
 
 out = photo_filter.to_uint8(filtered)
 write_gray("out.png", denoise(out, True))                  # включено
@@ -212,7 +214,7 @@ write_gray("out.png", denoise(out, True, radius=3, sigma_range=25.0))
 фильтра:**
 
 ```python
-from photo import photo_filter, read_gray, write_gray
+from ihf.photo import photo_filter, read_gray, write_gray
 
 photo = read_gray("examples/pic1.png")
 f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0,

@@ -9,9 +9,9 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from photo import photo_filter, read_gray, write_gray, denoise
+from ihf.photo import photo_filter, read_gray, write_gray, denoise
 
 SRC_PATH = Path(__file__).with_name("pic1.png")
 DST_PATH = Path(__file__).with_name("pic1_processed.png")

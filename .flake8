@@ -28,6 +28,7 @@ extend-ignore =
 # tests и examples: импорты проекта идут после sys.path.insert — E402
 per-file-ignores =
     tests/test_all.py:E402
+    tests/test_imports.py:E402
     tests/synthetic_images.py:E402
     examples/bw_image.py:E402
     examples/color_image.py:E402

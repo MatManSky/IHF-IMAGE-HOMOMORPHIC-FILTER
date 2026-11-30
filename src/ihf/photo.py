@@ -25,10 +25,10 @@ import inspect
 import numpy as np
 from PIL import Image
 
-import filtration
-from color_filter import (CHANNELS, rgb_to_ycbcr, ycbcr_to_rgb)
+from . import filtration
+from .color_filter import (CHANNELS, rgb_to_ycbcr, ycbcr_to_rgb)
 # CHANNELS = 3
-from filter import homomorphic_filter, MIN_VALUE # MIN_VALUE = 1.0
+from .filter import homomorphic_filter, MIN_VALUE # MIN_VALUE = 1.0
 
 
 # Границы растяжки диапазона

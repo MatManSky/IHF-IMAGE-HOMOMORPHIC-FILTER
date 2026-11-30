@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ihf"
+description = "IHF — гомоморфная фильтрация изображений (MPFR 256 бит)"
+readme = {file = "README.md", content-type = "text/markdown"}
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dynamic = ["version"]
+authors = [{name = "MatManSky"}]
+dependencies = [
+    "numpy>=2.0",
+    "gmpy2>=2.2.0",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+docs = ["matplotlib"]
+test = ["pytest", "flake8"]
+
+[project.urls]
+Homepage = "https://github.com/ramazan-2000/ihf"
+
+[tool.setuptools.dynamic]
+version = {attr = "ihf._version.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

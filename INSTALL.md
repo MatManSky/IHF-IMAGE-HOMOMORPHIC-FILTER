@@ -37,6 +37,20 @@ source .venv/bin/activate           # Linux / macOS
 pip install -r requirements.txt
 ```
 
+### Установка пакета
+
+Установить `ihf` в режиме разработки (код правится без переустановки):
+
+```bash
+pip install -e .                    # только пакет
+pip install -e ".[test]"            # + pytest и flake8
+pip install -e ".[docs]"            # + matplotlib для docs/*.py
+pip install -e ".[test,docs]"       # всё сразу
+```
+
+После этого `import ihf` работает из любого каталога, а версия доступна
+как `ihf.__version__`.
+
 ### Системные зависимости
 
 Если сборка `gmpy2` из исходников падает из-за отсутствия заголовков
@@ -73,7 +87,7 @@ brew install gmp mpfr libmpc
 `python`, и `python3`). Без активации на Linux/macOS используйте `python3`.
 
 ```bash
-python main.py                      # тесты фильтра / filter tests
+python -m pytest tests -q           # 156 тестов
 python examples/bw_image.py         # Фотография в оттенках серого
 python examples/color_image.py      # Цветная фотография
 ```
@@ -81,7 +95,7 @@ python examples/color_image.py      # Цветная фотография
 ### Тесты
 
 ```bash
-python -m pytest tests/ -q          # 100 тестов / 100 tests
+python -m pytest tests/ -q          # 156 тестов / 156 tests
 python tests/test_all.py            # то же без pytest
 ```
 
@@ -120,6 +134,20 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
+### Installing the package
+
+Install `ihf` in development mode (edits take effect without reinstalling):
+
+```bash
+pip install -e .                    # package only
+pip install -e ".[test]"            # + pytest and flake8
+pip install -e ".[docs]"            # + matplotlib for docs/*.py
+pip install -e ".[test,docs]"       # everything
+```
+
+After that `import ihf` works from any directory, and the version is
+available as `ihf.__version__`.
+
 ### System dependencies
 
 If building `gmpy2` from source fails due to missing headers for `libgmp`,
@@ -157,14 +185,14 @@ provides both `python` and `python3`). Without activation, use `python3`
 on Linux/macOS.
 
 ```bash
-python main.py                  # filter tests
-python examples/bw_image.py     # Grayscale photo
-python examples/color_image.py  # Color photo
+python -m pytest tests -q           # 156 tests
+python examples/bw_image.py         # Grayscale photo
+python examples/color_image.py      # Color photo
 ```
 
 ### Tests
 
 ```bash
-python -m pytest tests/ -q          # 100 tests
+python -m pytest tests/ -q          # 156 tests
 python tests/test_all.py            # same without pytest
 ```
