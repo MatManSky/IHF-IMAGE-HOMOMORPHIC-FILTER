@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from ihf.photo import photo_filter, read_gray, write_gray, denoise
+from homomorphic.photo import photo_filter, read_gray, write_gray, denoise
 
 SRC_PATH = Path(__file__).with_name("pic1.png")
 DST_PATH = Path(__file__).with_name("pic1_processed.png")

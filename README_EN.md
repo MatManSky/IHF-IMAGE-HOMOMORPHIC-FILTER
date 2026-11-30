@@ -4,7 +4,7 @@
 
 ## Homomorphic image filtering using arbitrary-precision arithmetic
 
-**Version**: `python -c "import ihf; print(ihf.__version__)"`
+**Version**: `python -c "import homomorphic; print(homomorphic.__version__)"`
 
 **Install**: `pip install -e .` (see [INSTALL.md](INSTALL.md))
 
@@ -46,8 +46,8 @@ python examples/color_image.py    # Color photo (RGB)
 
 ### Synthetic image matrix
 ```python
-from ihf.image import create_image
-from ihf.filter import homomorphic_filter
+from homomorphic.image import create_image
+from homomorphic.filter import homomorphic_filter
 
 # E — illumination (int 1..255), R — reflectance (float (R_MIN, 1]), I = E·R
 e, r, i = create_image("const", "chess", 64, 64)
@@ -59,7 +59,7 @@ filtered = f.apply(i)
 
 ### Grayscale photo
 ```python
-from ihf.photo import photo_filter, read_gray, write_gray
+from homomorphic.photo import photo_filter, read_gray, write_gray
 
 photo = read_gray("examples/pic1.png")           # float64 (n, m), values > 0
 f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0)  # pad="reflect" by default
@@ -78,8 +78,8 @@ Three processing modes (`mode`):
 #### Per-channel RGB
 
 ```python
-from ihf.photo import photo_filter, read_rgb, write_rgb
-from ihf.color_filter import color_homomorphic_filter
+from homomorphic.photo import photo_filter, read_rgb, write_rgb
+from homomorphic.color_filter import color_homomorphic_filter
 
 photo = read_rgb("examples/pic3_small.png")  # float64 (n, m, 3 or 4), RGB or RGBA; alpha preserved
 
@@ -113,8 +113,8 @@ adjust low-frequency gains using a ROI of neutral material
 
 ```python
 import numpy as np
-from ihf.processing import white_balance, white_balance_gains, gray_world
-from ihf.photo import read_rgb, photo_filter
+from homomorphic.processing import white_balance, white_balance_gains, gray_world
+from homomorphic.photo import read_rgb, photo_filter
 
 photo = read_rgb("examples/white_paper.png")
 
@@ -143,8 +143,8 @@ gains = white_balance_gains(photo, mask)
 In these modes, gains must be **scalar** (applied to the luma channel only):
 
 ```python
-from ihf.photo import photo_filter, read_rgb, write_rgb
-from ihf.color_filter import color_homomorphic_filter
+from homomorphic.photo import photo_filter, read_rgb, write_rgb
+from homomorphic.color_filter import color_homomorphic_filter
 
 photo = read_rgb("examples/pic3_small.png")
 
@@ -196,7 +196,7 @@ Disabled by default (`DENOISE_DEFAULT = False`).
 **1. Standalone function after output:**
 
 ```python
-from ihf.photo import photo_filter, denoise, read_gray, write_gray
+from homomorphic.photo import photo_filter, denoise, read_gray, write_gray
 
 out = photo_filter.to_uint8(filtered)
 write_gray("out.png", denoise(out, True))                          # enabled
@@ -206,7 +206,7 @@ write_gray("out.png", denoise(out, True, radius=3, sigma_range=25.0))
 **2. Via `process()` — choose position relative to the homomorphic filter:**
 
 ```python
-from ihf.photo import photo_filter, read_gray, write_gray
+from homomorphic.photo import photo_filter, read_gray, write_gray
 
 photo = read_gray("examples/pic1.png")
 f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0,

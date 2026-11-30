@@ -39,7 +39,7 @@ pip install -r requirements.txt
 
 ### Установка пакета
 
-Установить `ihf` в режиме разработки (код правится без переустановки):
+Установить `homomorphic` в режиме разработки (код правится без переустановки):
 
 ```bash
 pip install -e .                    # только пакет
@@ -48,8 +48,8 @@ pip install -e ".[docs]"            # + matplotlib для docs/*.py
 pip install -e ".[test,docs]"       # всё сразу
 ```
 
-После этого `import ihf` работает из любого каталога, а версия доступна
-как `ihf.__version__`.
+После этого `import homomorphic` работает из любого каталога, а версия доступна
+как `homomorphic.__version__`.
 
 ### Системные зависимости
 
@@ -136,7 +136,7 @@ pip install -r requirements.txt
 
 ### Installing the package
 
-Install `ihf` in development mode (edits take effect without reinstalling):
+Install `homomorphic` in development mode (edits take effect without reinstalling):
 
 ```bash
 pip install -e .                    # package only
@@ -145,8 +145,8 @@ pip install -e ".[docs]"            # + matplotlib for docs/*.py
 pip install -e ".[test,docs]"       # everything
 ```
 
-After that `import ihf` works from any directory, and the version is
-available as `ihf.__version__`.
+After that `import homomorphic` works from any directory, and the version is
+available as `homomorphic.__version__`.
 
 ### System dependencies
 

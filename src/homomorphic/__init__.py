@@ -18,12 +18,13 @@ IHF — гомоморфная фильтрация изображений (Imag
                  gray_world, gray_world_gains, balance
     Фильтры:     get_filter, get_window
 
-Модуль ``filter`` не экспортируется через ``from ihf import *``, чтобы не
-затенять встроенную функцию ``filter()``; он доступен как ``ihf.filter``.
+Модуль ``filter`` не экспортируется через ``from homomorphic import *``,
+чтобы не затенять встроенную функцию ``filter()``; он доступен как
+``homomorphic.filter``.
 
 Побочный эффект импорта: модуль ``filter`` при импорте выставляет глобальный
-контекст точности gmpy2 в 256 бит. Это происходит при импорте ``ihf``, так
-как публичный API включает ``homomorphic_filter``.
+контекст точности gmpy2 в 256 бит. Это происходит при импорте
+``homomorphic``, так как публичный API включает ``homomorphic_filter``.
 """
 
 from ._version import __version__

@@ -50,15 +50,16 @@ from PIL import Image  # проверка контейнера PNG (16-битн�
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_ROOT, "src"))
 
-import ihf.filtration as filtration
-import ihf.image as image_mod
-import ihf.photo as photo_mod
-import ihf.processing as processing
-from ihf.filter import (homomorphic_filter, MIN_VALUE, _EPS, _WINDOW_FLOOR,
-                        _fft_1d, _dft_1d, _fft_2d, _twiddle_table,
-                        _roots_of_unity, _bitrev_swaps)
-from ihf.color_filter import color_homomorphic_filter
-from ihf.image import R_MIN
+import homomorphic.filtration as filtration
+import homomorphic.image as image_mod
+import homomorphic.photo as photo_mod
+import homomorphic.processing as processing
+from homomorphic.filter import (
+    homomorphic_filter, MIN_VALUE, _EPS, _WINDOW_FLOOR,
+    _fft_1d, _dft_1d, _fft_2d, _twiddle_table,
+    _roots_of_unity, _bitrev_swaps)
+from homomorphic.color_filter import color_homomorphic_filter
+from homomorphic.image import R_MIN
 
 # Кадр небольшой: БПФ radix-2 требует степень двойки
 N, M = 16, 16
@@ -681,7 +682,7 @@ def test_color_parallel_matches_sequential():
 
 # YCbCr-режим: фильтрация только Y, цвет сохраняется
 
-from ihf.color_filter import rgb_to_ycbcr, ycbcr_to_rgb
+from homomorphic.color_filter import rgb_to_ycbcr, ycbcr_to_rgb
 
 
 def test_rgb_ycbcr_roundtrip():
@@ -764,7 +765,7 @@ def test_rct_forward_inverse_roundtrip():
     """RCT прямая+обратная конверсия точна (0 LSB) на 256^3 подмножестве"""
     rng = np.random.default_rng(7)
     rgb = rng.integers(0, 256, (16, 16, 3)).astype(np.float64)
-    from ihf.color_filter import _rct_forward, _rct_inverse
+    from homomorphic.color_filter import _rct_forward, _rct_inverse
     back = _rct_inverse(_rct_forward(rgb))
     assert np.abs(back.astype(np.float64) - rgb).max() == 0.0, \
         "RCT round-trip исказил кадр"
@@ -1034,7 +1035,7 @@ def test_wb_uniform_compression():
 
 def test_wb_preserves_detail_contrast():
     """WB масштабирует E, но не трогает R-компоненту (детали)."""
-    from ihf.filter import homomorphic_filter
+    from homomorphic.filter import homomorphic_filter
     img, mask = _wb_frame()
     f = homomorphic_filter(lf_gain=0.0, hf_gain=1.0, d0=16.0)
     r_orig = np.stack([f.apply(img[..., k], as_float=True) for k in range(3)])

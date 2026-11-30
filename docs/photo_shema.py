@@ -101,11 +101,11 @@ def check_api() -> None:
     # Проверить, что обе схемы соответствуют коду
     import numpy as np
 
-    import ihf.color_filter as color_filter
-    import ihf.filtration as filtration
-    import ihf.filter as ihf_filter
-    import ihf.photo as photo
-    import ihf.processing as processing
+    import homomorphic.color_filter as color_filter
+    import homomorphic.filtration as filtration
+    import homomorphic.filter as hm_filter
+    import homomorphic.photo as photo
+    import homomorphic.processing as processing
     needed = {
         photo: ["read_gray", "write_gray", "read_rgb", "write_rgb",
                 "photo_filter", "bilateral", "denoise"],
@@ -115,7 +115,7 @@ def check_api() -> None:
                      "white_balance", "gray_world",
                      "white_balance_gains", "gray_world_gains"],
         filtration: ["DEFAULT_LF_FILTER", "D0_DEFAULT"],
-        ihf_filter: ["homomorphic_filter", "MIN_VALUE"],
+        hm_filter: ["homomorphic_filter", "MIN_VALUE"],
     }
     for module, names in needed.items():
         for name in names:
@@ -150,7 +150,7 @@ def check_api() -> None:
     assert "percentile_ycbcr" in photo._output_types
 
     # Цвет — только 8 бит: 10/12/16-битный вывод write_rgb отклоняет
-    bad = Path(tempfile.gettempdir()) / "ihf_bad_dtype.png"
+    bad = Path(tempfile.gettempdir()) / "hm_bad_dtype.png"
     try:
         photo.write_rgb(bad, np.zeros((2, 2, 3), dtype=np.int64))
         raise AssertionError("write_rgb пропустил не-uint8")
