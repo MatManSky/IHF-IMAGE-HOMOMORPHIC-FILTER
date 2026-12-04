@@ -1,6 +1,12 @@
 """
 Архитектура программного комплекса: модули и зависимости между ними.
 
+Раскладка вычисляется по метрикам шрифтов, а не задана координатами:
+ширина блока — по самой длинной строке, высота ряда — по самому высокому
+блоку ряда, положение тела — по высоте заголовка. Правка текстов
+не требует расчёта геометрии: блок вырастет сам, а все
+ряды останутся выровнены по левому и правому краю.
+
 Запуск:
     python docs/architecture.py            # пишет docs/architecture.png
     python docs/architecture.py --en       # + docs/architecture_en.png
@@ -14,6 +20,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
 
 _OUT_EN = Path(__file__).with_name("architecture_en.png")
+OUT_PATH = Path(__file__).with_name("architecture.png")
 
 LANGS = {
     "ru": {
@@ -41,24 +48,24 @@ LANGS = {
         "photo": ("photo.py", "read_gray/write_gray, read_rgb/write_rgb\n"
                               "photo_filter\n"
                               "to_uint8/10/12/16: no | percentile\n"
-                               "| percentile_ycbcr | gamma\n"
-                               "bilateral, denoise — до и/или после (выкл)"),
+                              "| percentile_ycbcr | gamma\n"
+                              "bilateral, denoise — до и/или после (выкл)"),
         "filter_core": ("filter.py — ядро гомоморфной фильтрации "
                         "(mpfr/mpc, 256 бит)",
                         "homomorphic_filter: apply(image, pad, window), "
                         "apply_info(...)\n"
-                        "стадии — как в shema.py: вход → log2 → "
+                        "стадии — как в photo_shema.py: вход → log2 → "
                         "окно + дополнение → прямое БПФ\n"
                         "(Кули-Тьюки) → ФНЧ × lf_gain и ФВЧ × hf_gain → "
                         "объединение (НЧ + ВЧ)\n"
                         "→ обратное БПФ → анти-дополнение → exp2 → "
                         "округление → выход int64\n"
-                         "pad = zero | reflect, окна hann | tukey "
-                         "(делятся после ОБПФ);\n"
-                         "as_float=True — выход без округления, mpfr-вход "
-                         "не покидает MPFR до exp2;\n"
-                          "MIN_VALUE = 1 поднимает неположительную яркость, "
-                          "компенсируется на выходе"),
+                        "pad = zero | reflect, окна hann | tukey "
+                        "(делятся после ОБПФ);\n"
+                        "as_float=True — выход без округления, mpfr-вход "
+                        "не покидает MPFR до exp2;\n"
+                        "MIN_VALUE = 1 поднимает неположительную яркость, "
+                        "компенсируется на выходе"),
         "filtration": ("filtration.py — функции частотной области (mpfr)",
                        "get_filter: lp/hp Баттерворт · Чебышёв-1 · "
                        "Гаусс · allpass "
@@ -74,8 +81,8 @@ LANGS = {
                  "арифметика (filter, filtration)\n"
                  "Pillow — чтение и запись фото (photo) · matplotlib — только "
                  "схемы docs/"),
-        "legend": "Пунктир — то, что не входит в релиз "
-                  "(внешние библиотеки)",
+        "legend": "Стрелка — зависимость: от модуля к тому, кто его "
+                  "вызывает\nПунктир — вне релиза (внешние библиотеки)",
     },
     "en": {
         "title": "IHF — software architecture for "
@@ -86,11 +93,11 @@ LANGS = {
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
                                         "make_colder, make_warmer,\n"
-                                        "white_balance"),
+                                        "white_balance, gray_world, gains"),
         "bw_example": ("examples/bw_image.py", "BW: pic1.png →\n"
                                                "pic1_processed.png"),
         "color_example": ("examples/color_image*.py",
-                           "color: pic3_small → _cold\n"
+                          "color: pic3_small → _cold\n"
                           "ycbcr: → _ycbcr\n"
                           "(mode=rgb | ycbcr)"),
         "image": ("image.py", "create_image() (E, R, I = E·R)\n"
@@ -102,24 +109,24 @@ LANGS = {
         "photo": ("photo.py", "read_gray/write_gray, read_rgb/write_rgb\n"
                               "photo_filter\n"
                               "to_uint8/10/12/16: no | percentile\n"
-                               "| percentile_ycbcr | gamma\n"
-                               "bilateral, denoise — before/after (off)"),
+                              "| percentile_ycbcr | gamma\n"
+                              "bilateral, denoise — before/after (off)"),
         "filter_core": ("filter.py — homomorphic filtering core "
                         "(mpfr/mpc, 256 bit)",
                         "homomorphic_filter: apply(image, pad, window), "
                         "apply_info(...)\n"
-                        "stages — as in shema.py: input → log2 → "
+                        "stages — as in photo_shema.py: input → log2 → "
                         "window + padding → direct DFT\n"
                         "(Cooley-Tukey) → LPF × lf_gain and HPF × hf_gain "
                         "→ combine (LF + HF)\n"
                         "→ inverse DFT → anti-padding → exp2 → round "
                         "→ output int64\n"
-                         "pad = zero | reflect, windows hann | tukey "
-                         "(divided after IDFT);\n"
-                         "as_float=True — output without rounding, mpfr input "
-                         "stays in MPFR up to exp2;\n"
-                          "MIN_VALUE = 1 lifts non-positive brightness, "
-                          "compensated at output"),
+                        "pad = zero | reflect, windows hann | tukey "
+                        "(divided after IDFT);\n"
+                        "as_float=True — output without rounding, mpfr input "
+                        "stays in MPFR up to exp2;\n"
+                        "MIN_VALUE = 1 lifts non-positive brightness, "
+                        "compensated at output"),
         "filtration": ("filtration.py — frequency-domain functions (mpfr)",
                        "get_filter: lp/hp Butterworth · Chebyshev-1 · "
                        "Gaussian · allpass "
@@ -135,12 +142,10 @@ LANGS = {
                  "arithmetic (filter, filtration)\n"
                  "Pillow — photo read/write (photo) · matplotlib — "
                  "docs/ schemes only"),
-        "legend": "Dashed — excluded from release "
-                  "(external libraries)",
+        "legend": "Arrow — dependency: from a module to the one that calls "
+                  "it\nDashed — excluded from release (external libraries)",
     },
 }
-
-OUT_PATH = Path(__file__).with_name("architecture.png")
 
 BLACK = "black"
 WHITE = "white"
@@ -149,126 +154,257 @@ SHADOW = "#00000018"
 
 TITLE_FS = 10.5
 BODY_FS = 8.5
+LINES = 1.42         # межстрочный интервал
+HEAD_FS = {"filter_core": 12, "filtration": 11, "libs": 10}
+
+# Геометрия (в единицах оси)
+UNIT = 0.845         # дюймов на единицу оси — задаёт относительный кегль
+MARGIN = 1.0         # поле схемы слева и справа
+SIDE = 0.25          # внутренний боковой отступ блока
+PAD = 0.17           # внутренний вертикальный отступ блока
+GAP_TB = 0.10        # зазор между заголовком и телом блока
+GAP_X = 0.30         # минимальный зазор между блоками в ряду
+GAP_Y = 0.60         # базовый зазор между рядами (коридор для стрелок)
+# Зазоры рядов снизу вверх (ROWS): libs→filtration расширен под двухстрочную
+# подпись, остальные сжаты до базы или чуть меньше — там идёт по одной
+# вертикальной стрелке.
+GAPS_Y = [0.78, GAP_Y, 0.50, 0.54]
+HEAD_AREA = 0.76     # место под заголовок схемы и коридор над верхним рядом
+FOOT_AREA = 0.10     # поле снизу (легенда перенесена в зазор рядов)
+
+# Стартовые границы осей для снятия метрик: масштаб = UNIT дюймов на
+# единицу, поэтому измеренные размеры остаются верными после того, как
+# figsize будет пересчитан под фактический размер схемы.
+PROBE_X = 13.1 / UNIT
+PROBE_Y = 11.5 / UNIT
+
+# Ряды снизу вверх; блоки ряда выровнены по высоте и растянуты на всю ширину
+ROWS = [
+    ("libs", ("libs",), True),
+    ("filtration", ("filtration",), False),
+    ("core", ("filter_core",), False),
+    ("middle", ("tests", "color_filter", "photo"), False),
+    ("top", ("image", "processing", "bw_example", "color_example"), False),
+]
+
+# Прямые зависимости: (источник, цель) — стрелка по общему x, направление
+# выбирается автоматически: src ниже dst — вверх, src выше dst — вниз.
+VLINKS = [
+    ("image", "tests"),
+    ("color_filter", "processing"),
+    ("photo", "bw_example"),
+    ("photo", "color_example"),
+    ("filter_core", "color_filter"),
+    ("filter_core", "photo"),
+    ("libs", "filtration"),
+    ("filtration", "filter_core"),
+]
+# Горизонтальные зависимости: стрелка между блоками одного ряда
+HLINKS = [
+    ("color_filter", "tests"),
+]
 
 
-def _render(lang: str, fig, ax) -> None:
-    ax.set_xlim(0, 21)
-    ax.set_ylim(0, 11.6)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    L = LANGS[lang]
+def _measure(ax, rend, text, fs, bold):
+    """Размер текста в единицах оси (ширина, высота)"""
+    t = ax.text(0, 0, text, fontsize=fs, linespacing=LINES, ha="center",
+                va="center", fontweight="bold" if bold else "normal")
+    bb = t.get_window_extent(renderer=rend)
+    t.remove()
+    (x0, y0), (x1, y1) = ax.transData.inverted().transform(
+        [(bb.x0, bb.y0), (bb.x1, bb.y1)])
+    return x1 - x0, y1 - y0
 
-    def draw_box(x, y, title, body="", w=3.4, h=1.4, fs=TITLE_FS, dashed=False,
-                 body_dy=0.22):
-        """
-        Скруглённый блок с мягкой тенью: заголовок (модуль)
-        и тело (что делает).
-        x, y — координаты центра.
-        w, h — ширина и высота.
-        dashed=True — блок вне релиза (тесты, внешние библиотеки).
-        body_dy — сдвиг тела вниз от центра (для низких блоков меньше).
-    """
-        ls = (0, (5, 3)) if dashed else 'solid'
-        ax.add_patch(FancyBboxPatch(
-            (x - w/2 + 0.06, y - h/2 - 0.06), w, h,
-            boxstyle="round,pad=0.02,rounding_size=0.18",
-            fc=SHADOW, ec="none", zorder=2))
-        ax.add_patch(FancyBboxPatch(
-            (x - w/2, y - h/2), w, h,
-            boxstyle="round,pad=0.02,rounding_size=0.18",
-            fc=WHITE, ec=BLACK, lw=1.5, linestyle=ls, zorder=3))
-        if body:
-            ax.text(x, y + h/2 - 0.34, title, ha='center', va='center',
-                    fontsize=fs, fontweight='bold', zorder=4, color=BLACK)
-            ax.text(x, y - body_dy, body, ha='center', va='center',
-                    fontsize=BODY_FS, zorder=4, color=BLACK, linespacing=1.5)
-        else:
-            ax.text(x, y, title, ha='center', va='center', fontsize=fs,
-                    fontweight='bold', zorder=4, color=BLACK)
 
-    def arrow(x1, y1, x2, y2, rad=0.0, lw=1.6, dashed=False):
-        # Стрелка зависимости
-        ls = (0, (5, 3)) if dashed else 'solid'
-        ax.add_patch(FancyArrowPatch(
-            (x1, y1), (x2, y2),
-            arrowstyle='-|>', mutation_scale=14,
-            color=BLACK, lw=lw, linestyle=ls,
-            connectionstyle=f"arc3,rad={rad}", zorder=1))
+def _metrics(ax, rend, lang):
+    """Минимальные ширина и высота каждого блока по метрикам шрифта"""
+    out = {}
+    for key, val in LANGS[lang].items():
+        if key in ("title", "legend"):
+            continue
+        head, body = val
+        hfs = HEAD_FS.get(key, TITLE_FS)
+        hw, hh = _measure(ax, rend, head, hfs, True)
+        bw, bh = _measure(ax, rend, body, BODY_FS, False)
+        out[key] = {
+            "w": max(hw, bw) + 2 * SIDE,
+            "h": 2 * PAD + hh + GAP_TB + bh,
+            "head_h": hh,
+            "body_h": bh,
+        }
+    return out
 
-    def route(points, lw=1.6, dashed=False):
-        ls = (0, (5, 3)) if dashed else 'solid'
-        xs, ys = zip(*points)
-        ax.plot(xs[:-1], ys[:-1], color=BLACK, lw=lw, linestyle=ls,
-                solid_joinstyle="miter", zorder=1)
-        arrow(*points[-2], *points[-1], lw=lw, dashed=dashed)
 
-    # Заголовок
-    ax.text(10.5, 11.3, L["title"],
-            ha='center', va='center', fontsize=14, fontweight='bold',
+def _layout(ax, rend, lang):
+    """Координаты блоков: все ряды выровнены по левому и правому краю"""
+    met = _metrics(ax, rend, lang)
+    # рабочая ширина — по самому плотному ряду
+    xw = max(sum(met[k]["w"] for k in keys) + GAP_X * (len(keys) - 1)
+             for _, keys, _ in ROWS)
+
+    total_h = sum(max(met[k]["h"] for k in keys) for _, keys, _ in ROWS)
+    ylim = FOOT_AREA + total_h + sum(GAPS_Y) + HEAD_AREA
+
+    boxes, y, bands = {}, FOOT_AREA, {}
+    for i, (name, keys, _) in enumerate(ROWS):
+        h_row = max(met[k]["h"] for k in keys)
+        n = len(keys)
+        tot = sum(met[k]["w"] for k in keys)
+        # Ряд заполняет всю рабочую ширину: одиночный блок растягивается
+        # в полосу, многосоставный — равномерными зазорами
+        slack = (xw - tot) / (n - 1) if n > 1 else 0.0
+        x = MARGIN
+        for k in keys:
+            w = xw if n == 1 else met[k]["w"]
+            h = met[k]["h"]
+            cy = y + h_row / 2          # полоса ряда, блок по её центру
+            boxes[k] = {"x": x + w / 2, "y": cy, "w": w, "h": h,
+                        "head_h": met[k]["head_h"],
+                        "body_h": met[k]["body_h"]}
+            x += w + slack
+        bands[name] = (y, y + h_row)
+        # после последнего ряда зазор не нужен
+        y += h_row + (GAPS_Y[i] if i < len(GAPS_Y) else 0.0)
+    return boxes, 2 * MARGIN + xw, ylim, bands
+
+
+def _box(ax, spec, head, body, fs, dashed=False):
+    """Скруглённый блок с мягкой тенью; тело позиционируется по метрикам"""
+    x, y, w, h = spec["x"], spec["y"], spec["w"], spec["h"]
+    ls = (0, (5, 3)) if dashed else "solid"
+    ax.add_patch(FancyBboxPatch((x - w / 2 + 0.06, y - h / 2 - 0.06), w, h,
+                                boxstyle="round,pad=0.02,rounding_size=0.18",
+                                fc=SHADOW, ec="none", zorder=2))
+    ax.add_patch(FancyBboxPatch((x - w / 2, y - h / 2), w, h,
+                                boxstyle="round,pad=0.02,rounding_size=0.18",
+                                fc=WHITE, ec=BLACK, lw=1.5, linestyle=ls,
+                                zorder=3))
+    # заголовок прижат к верху, тело — к низу; между ними GAP_TB
+    ax.text(x, y + h / 2 - PAD - spec["head_h"] / 2, head, ha="center",
+            va="center", fontsize=fs, fontweight="bold", zorder=4,
+            color=BLACK)
+    ax.text(x, y - h / 2 + PAD + spec["body_h"] / 2, body, ha="center",
+            va="center", fontsize=BODY_FS, linespacing=LINES, zorder=4,
             color=BLACK)
 
-    # Верхний ряд
-    y0 = 9.7
-    draw_box(6.7, y0, *L["tests"])
-    draw_box(10.4, y0, *L["processing"], w=2.8, h=1.6)
-    draw_box(14.3, y0, *L["bw_example"], w=3.8)
-    draw_box(18.5, y0, *L["color_example"], w=3.7)
 
-    # Второй ряд
-    y1 = 7.4
-    draw_box(2.7, y1, *L["image"], h=1.6)
-    draw_box(8.6, y1, *L["color_filter"], w=4.4, h=1.6)
-    draw_box(14.6, y1, *L["photo"], w=4.4, h=1.8)
-
-    # Гомоморфный фильтр
-    y2 = 4.8
-    H2 = 2.8
-    TOP2, BOT2 = y2 + H2 / 2, y2 - H2 / 2
-    draw_box(10.0, y2, *L["filter_core"], w=14.0, h=H2, fs=12, body_dy=0.44)
-
-    # Функции частотной области
-    y3 = 2.3
-    draw_box(10.0, y3, *L["filtration"], w=14.0, h=1.5, fs=11)
-
-    # Внешние библиотеки
-    y4 = 0.62
-    draw_box(10.9, y4, *L["libs"], w=19.8, h=1.1, fs=10, dashed=True,
-             body_dy=0.12)
-
-    # Зависимости
-    arrow(4.4, y1 + 0.8, 5.0, y0 - 0.7)
-    arrow(7.4, y1 + 0.8, 6.7, y0 - 0.7)
-    arrow(9.2, y1 + 0.8, 9.6, y0 - 0.8)
-    arrow(14.2, y1 + 0.9, 14.5, y0 - 0.7)
-    arrow(15.6, y1 + 0.9, 17.4, y0 - 0.7)
-    route([(11.3, y0 + 0.8), (11.3, 10.75),
-           (18.5, 10.75), (18.5, y0 + 0.7)])
-    route([(11.6, TOP2), (11.6, 8.55),
-           (12.8, 8.55), (12.8, y0 - 0.7)])
-    arrow(8.6, TOP2, 8.6, y1 - 0.8)
-    route([(17.0, y2), (20.2, y2),
-           (20.2, 7.0), (16.8, 7.0)])
-    arrow(10.0, y4 + 0.55, 10.0, y3 - 0.75)
-    arrow(10.0, y3 + 0.75, 10.0, BOT2)
-
-    # Подписи
-    ax.text(0.4, 1.3, L["legend"],
-            ha='left', va='bottom', fontsize=8.5, color=GRAY)
+def _arrow(ax, x1, y1, x2, y2, lw=1.6, dashed=False, z=4):
+    """Стрелка поверх блоков"""
+    ls = (0, (5, 3)) if dashed else "solid"
+    ax.add_patch(FancyArrowPatch((x1, y1), (x2, y2), arrowstyle="-|>",
+                                 mutation_scale=14, color=BLACK, lw=lw,
+                                 linestyle=ls, zorder=z))
 
 
-fig, ax = plt.subplots(figsize=(18, 9.8))
-_render("ru", fig, ax)
+def _route(ax, pts, lw=1.6):
+    """Ломаная зависимость: линия под блоками, наконечник над ними"""
+    xs, ys = zip(*pts)
+    ax.plot(xs, ys, color=BLACK, lw=lw, solid_joinstyle="miter", zorder=1)
+    _arrow(ax, *pts[-2], *pts[-1], lw=lw)
 
-fig.savefig(OUT_PATH, dpi=200, bbox_inches='tight',
-            facecolor='white', edgecolor='none')
-print(f"Записан {OUT_PATH.name}: {OUT_PATH.stat().st_size / 1000:.0f} КБ")
 
-if "--en" in sys.argv:
-    fig_en, ax_en = plt.subplots(figsize=(18, 9.8))
-    _render("en", fig_en, ax_en)
-    fig_en.savefig(_OUT_EN, dpi=200, bbox_inches='tight',
-                   facecolor='white', edgecolor='none')
-    print(f"Записан {_OUT_EN.name}: {_OUT_EN.stat().st_size / 1000:.0f} КБ")
+def _span(a, b):
+    """Общий x двух блоков (для вертикальной стрелки)"""
+    lo, hi = max(a["x"] - a["w"] / 2, b["x"] - b["w"] / 2), \
+        min(a["x"] + a["w"] / 2, b["x"] + b["w"] / 2)
+    return (lo + hi) / 2 if hi > lo else None
 
-if "--show" in sys.argv:
-    plt.show()
+
+def _vlink(ax, boxes, src, dst, lw=1.6):
+    """Стрелка зависимости по общему x; направление — от src к dst"""
+    x = _span(boxes[src], boxes[dst])
+    if x is None:
+        return False
+    a, b = boxes[src], boxes[dst]
+    if a["y"] <= b["y"]:
+        _arrow(ax, x, a["y"] + a["h"] / 2, x, b["y"] - b["h"] / 2, lw=lw)
+    else:
+        _arrow(ax, x, a["y"] - a["h"] / 2, x, b["y"] + b["h"] / 2, lw=lw)
+    return True
+
+
+def _hlink(ax, boxes, src, dst, lw=1.6):
+    """Стрелка зависимости между блоками одного ряда."""
+    a, b = boxes[src], boxes[dst]
+    y = (a["y"] + b["y"]) / 2
+    if a["x"] < b["x"]:
+        _arrow(ax, a["x"] + a["w"] / 2, y, b["x"] - b["w"] / 2, y, lw=lw)
+    else:
+        _arrow(ax, a["x"] - a["w"] / 2, y, b["x"] + b["w"] / 2, y, lw=lw)
+
+
+def _render(lang, fig, ax):
+    L = LANGS[lang]
+    ax.set_xlim(0, PROBE_X)
+    ax.set_ylim(0, PROBE_Y)
+    ax.set_aspect("equal")
+    ax.axis("off")
+    fig.canvas.draw()
+    rend = fig.canvas.get_renderer()
+    boxes, xlim, ylim, bands = _layout(ax, rend, lang)
+
+    fig.set_size_inches(xlim * UNIT, ylim * UNIT, forward=True)
+    ax.set_xlim(0, xlim)
+    ax.set_ylim(0, ylim)
+    cx = xlim / 2
+
+    ax.text(cx, ylim - 0.28, L["title"], ha="center", va="center",
+            fontsize=14, fontweight="bold", color=BLACK)
+
+    for _, keys, dashed in ROWS:
+        for k in keys:
+            head, body = L[k]
+            _box(ax, boxes[k], head, body, HEAD_FS.get(k, TITLE_FS), dashed)
+
+    def top(k, x):
+        return (x, boxes[k]["y"] + boxes[k]["h"] / 2)
+
+    def bottom(k, x):
+        return (x, boxes[k]["y"] - boxes[k]["h"] / 2)
+
+    for src, dst in VLINKS:
+        _vlink(ax, boxes, src, dst)
+
+    for src, dst in HLINKS:
+        _hlink(ax, boxes, src, dst)
+
+    # processing -> color_example
+    p, c = boxes["processing"], boxes["color_example"]
+    lane = bands["top"][1] + 0.22
+    x_up = p["x"] + p["w"] * 0.3
+    _route(ax, [top("processing", x_up), (x_up, lane), (c["x"], lane),
+                top("color_example", c["x"])])
+
+    # filter_core -> bw_example
+    slit = ((boxes["color_filter"]["x"] + boxes["color_filter"]["w"] / 2
+             + boxes["photo"]["x"] - boxes["photo"]["w"] / 2) / 2)
+    lane = (bands["core"][1] + bands["middle"][0]) / 2
+    _route(ax, [top("filter_core", slit), (slit, lane),
+                bottom("bw_example", slit)])
+
+    # Подпись — в зазоре между filtration и libs
+    ax.text(MARGIN, (bands["libs"][1] + bands["filtration"][0]) / 2,
+            L["legend"], ha="left", va="center", fontsize=8.5, linespacing=1.4,
+            color=GRAY)
+    return boxes
+
+
+def main():
+    outs = {"ru": OUT_PATH}
+    if "--en" in sys.argv:
+        outs["en"] = _OUT_EN
+
+    for lang, path in outs.items():
+        fig, ax = plt.subplots(figsize=(13.1, 11.5))
+        _render(lang, fig, ax)
+        fig.savefig(path, dpi=200, bbox_inches="tight", pad_inches=0.04,
+                    facecolor="white", edgecolor="none")
+        sz = path.stat().st_size / 1000
+        print(f"Записан {path.name}: {sz:.0f} КБ")
+
+    if "--show" in sys.argv:
+        plt.show()
+
+
+if __name__ == "__main__":
+    main()
