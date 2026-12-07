@@ -41,6 +41,7 @@ import os
 import struct
 import sys
 import tempfile
+import zlib
 
 import numpy as np
 import gmpy2
@@ -542,7 +543,7 @@ def test_write_gray_bits_roundtrip_is_exact():
 
 
 def test_bits_and_color_depth_are_validated():
-    """Разрядность и 16-битный цвет: внятный ValueError, а не молчание"""
+    """Разрядность и высокие биты цвета: внятный ValueError, а не молчание"""
     values = np.arange(16, dtype=np.float64).reshape(4, 4)
     assert _raises(ValueError, photo_mod.write_gray, os.devnull,
                    np.zeros((4, 4), np.uint16), 9), "bits=9 принят"
@@ -553,7 +554,384 @@ def test_bits_and_color_depth_are_validated():
         "maximum принят как параметр режима"
     assert _raises(ValueError, photo_mod.write_rgb, os.devnull,
                    np.zeros((4, 4, 3), np.uint16)), \
-        "16-битный цветной кадр принят записью"
+        "uint16 без bits принят 8-битной записью"
+    assert _raises(ValueError, photo_mod.write_rgb, os.devnull,
+                   np.zeros((4, 4, 3), np.uint16), 9), \
+        "write_rgb: bits=9 принят"
+    assert _raises(ValueError, photo_mod.read_rgb, os.devnull, bits=9), \
+        "read_rgb: bits=9 принят"
+    with tempfile.TemporaryDirectory() as d:
+        arr16 = np.zeros((4, 4, 3), np.uint16)
+        assert _raises(ValueError, photo_mod.write_rgb,
+                       os.path.join(d, "c.tif"), arr16, 12), \
+            "12-битный цвет записан не в PNG"
+        assert _raises(ValueError, photo_mod.write_rgb,
+                       os.path.join(d, "c.png"),
+                       np.zeros((4, 4, 2), np.uint16), 12), \
+            "кадр с двумя каналами принят"
+        path8 = os.path.join(d, "c8.png")
+        photo_mod.write_rgb(path8, np.zeros((4, 4, 3), np.uint8))
+        assert _raises(ValueError, photo_mod.read_rgb, path8, 12), \
+            "8-битный PNG прочитан как 12-битный"
+        gray = os.path.join(d, "g.png")
+        photo_mod.write_gray(gray, np.zeros((4, 4), np.uint16), bits=16)
+        assert _raises(ValueError, photo_mod.read_rgb, gray, 16), \
+            "серый 16-битный PNG прочитан как цветной"
+        junk = os.path.join(d, "junk.png")
+        with open(junk, "wb") as handle:
+            handle.write(b"not a png at all")
+        assert _raises(ValueError, photo_mod.read_rgb, junk, 16), \
+            "мусорный файл прочитан как 16-битный PNG"
+        cut = os.path.join(d, "cut.png")
+        photo_mod.write_rgb(cut, np.zeros((4, 4, 3), np.uint16), bits=16)
+        with open(cut, "rb") as handle:
+            data = handle.read()
+        with open(cut, "wb") as handle:
+            handle.write(data[:len(data) // 2])
+        assert _raises(ValueError, photo_mod.read_rgb, cut, 16), \
+            "обрезанный 16-битный PNG прочитан"
+
+
+def _png16_filter_bytes(line, prev, bpp, filt):
+    # Закодировать строку PNG-фильтром filt (обратная к photo._png_unfilter)
+    out = bytearray(len(line))
+    for i, value in enumerate(line):
+        left = int(line[i - bpp]) if i >= bpp else 0
+        up = int(prev[i]) if prev is not None else 0
+        upleft = int(prev[i - bpp]) if (prev is not None and i >= bpp) else 0
+        if filt == 0:
+            pred = 0
+        elif filt == 1:
+            pred = left
+        elif filt == 2:
+            pred = up
+        elif filt == 3:
+            pred = (left + up) >> 1
+        else:
+            p = left + up - upleft
+            pa, pb, pc = abs(p - left), abs(p - up), abs(p - upleft)
+            if pa <= pb and pa <= pc:
+                pred = left
+            elif pb <= pc:
+                pred = up
+            else:
+                pred = upleft
+        out[i] = (int(value) - pred) & 0xFF
+    return bytes(out)
+
+
+def _png16_color_file(path, arr, filt):
+    # Собрать 16-битный цветной PNG со строковым фильтром filt (тест)
+    arr = np.asarray(arr, dtype=np.uint16)
+    height, width, channels = arr.shape
+    bpp = channels * 2
+    rows = b""
+    prev = None
+    for y in range(height):
+        line = arr[y].astype(">u2").view(np.uint8).reshape(-1)
+        rows += bytes([filt]) + _png16_filter_bytes(line, prev, bpp, filt)
+        prev = line
+
+    def chunk(tag, payload):
+        return (struct.pack(">I", len(payload)) + tag + payload
+                + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+    png = (photo_mod.PNG_SIGNATURE
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 16,
+                                        2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(rows))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as handle:
+        handle.write(png)
+
+
+def test_write_rgb_high_bits_roundtrip_is_exact():
+    """write_rgb/read_rgb 10/12/16 бит: RGB и RGBA, побитовый round-trip.
+
+    PNG не имеет 10/12-битного режима: значения кладутся старшими битами
+    16-битного контейнера (как в write_gray), 16 бит — родной режим
+    Truecolour. Pillow такой файл читает как 8-битный (старшие байты),
+    поэтому read_rgb(bits) разбирает контейнер сам.
+    """
+    rng = np.random.default_rng(25)
+    with tempfile.TemporaryDirectory() as d:
+        for bits in (10, 12, 16):
+            for channels in (3, 4):
+                values = rng.integers(0, photo_mod.MAX_UINT[bits] + 1,
+                                      (N, M, channels)).astype(np.uint16)
+                path = os.path.join(d, f"c{bits}_{channels}.png")
+                photo_mod.write_rgb(path, values, bits=bits)
+                with open(path, "rb") as handle:
+                    _, _, depth, color_type = struct.unpack(
+                        ">IIBB", handle.read()[16:26])
+                assert depth == 16, f"{bits} бит: в IHDR bit depth {depth}"
+                assert color_type == (2 if channels == 3 else 6), \
+                    f"{bits} бит: в IHDR color type {color_type}"
+                with Image.open(path) as picture:
+                    mode = picture.mode
+                assert mode == ("RGB" if channels == 3 else "RGBA"), \
+                    f"{bits} бит: Pillow прочитал режим {mode}"
+                back = photo_mod.read_rgb(path, bits=bits)
+                expected = values.astype(np.float64)
+                expected[..., :3] = np.maximum(expected[..., :3], MIN_VALUE)
+                assert np.array_equal(back, expected), \
+                    f"{bits} бит, {channels} каналов: round-trip не сошёлся"
+                if bits == 16:
+                    # без bits Pillow отдаёт старшие 8 бит — как read_gray
+                    shrunk = photo_mod.read_rgb(path)
+                    expected8 = (values >> 8).astype(np.float64)
+                    expected8[..., :3] = np.maximum(expected8[..., :3],
+                                                    MIN_VALUE)
+                    assert np.array_equal(shrunk, expected8), \
+                        "16 бит: чтение по умолчанию — не старшие 8 бит"
+
+
+def test_read_rgb_16bit_png_supports_all_filters():
+    """16-битный цветной PNG читается точно при фильтрах строк 0-4.
+
+    Наш писатель использует фильтр 0 (None), но чужие файлы (ImageMagick,
+    GIMP) применяют адаптивные фильтры Sub/Up/Average/Paeth — читатель
+    обязан снять любой из них.
+    """
+    rng = np.random.default_rng(26)
+    arr = rng.integers(0, 65536, (5, 4, 3)).astype(np.uint16)
+    with tempfile.TemporaryDirectory() as d:
+        for filt in range(5):
+            path = os.path.join(d, f"f{filt}.png")
+            _png16_color_file(path, arr, filt)
+            back = photo_mod.read_rgb(path, bits=16)
+            expected = np.maximum(arr.astype(np.float64), MIN_VALUE)
+            assert np.array_equal(back, expected), \
+                f"фильтр {filt}: 16-битный PNG прочитан неверно"
+
+
+def test_color_16bit_pipeline_roundtrip():
+    """16-битный тракт: RCT identity точен, запись/чтение 16 бит замыкают"""
+    rng = np.random.default_rng(27)
+    rgb = rng.integers(1, 65536, (N, M, 3)).astype(np.float64)
+    f = color_homomorphic_filter(lf_gain=1.0, hf_gain=1.0, d0=4.0,
+                                 pad="reflect", mode="rct")
+    out = f.apply(rgb)
+    assert np.abs(out.astype(np.float64) - rgb).max() == 0.0, \
+        "RCT identity исказил 16-битный кадр"
+    u16 = photo_mod.photo_filter.to_uint16(out, output="no")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "p16.png")
+        photo_mod.write_rgb(path, u16, bits=16)
+        back = photo_mod.read_rgb(path, bits=16)
+    assert np.array_equal(back, rgb), "16-битный тракт не замкнулся"
+
+    # RGB-режим (поканальные усиления) проходит через 16-битный вывод
+    g = color_homomorphic_filter(lf_gain=(0.98, 1.0, 1.02), hf_gain=1.0,
+                                 d0=4.0, pad="reflect")
+    out_rgb = g.apply(rgb)
+    u16_rgb = photo_mod.photo_filter.to_uint16(out_rgb, output="no")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "rgb16.png")
+        photo_mod.write_rgb(path, u16_rgb, bits=16)
+        back_rgb = photo_mod.read_rgb(path, bits=16)
+    assert np.array_equal(
+        back_rgb, np.maximum(u16_rgb.astype(np.float64), MIN_VALUE)), \
+        "RGB-режим на 16 битах не замкнулся"
+
+
+def test_color_ycbcr_16bit_neutral_identity():
+    """YCbCr на 16-битном кадре: нейтральные усиления дают <= 1 LSB"""
+    rng = np.random.default_rng(28)
+    rgb = rng.integers(1, 65536, (N, M, 3)).astype(np.float64)
+    f = color_homomorphic_filter(lf_gain=1.0, hf_gain=1.0, d0=4.0,
+                                 pad="reflect", mode="ycbcr")
+    out = f.apply(rgb)
+    assert np.abs(out.astype(np.float64) - rgb).max() <= 1.0, \
+        "YCbCr identity на 16 битах дал больше 1 LSB"
+
+
+def test_to_uint_alpha_scale():
+    """alpha_scale пересчитывает шкалу альфы при смене разрядности"""
+    rng = np.random.default_rng(29)
+    alpha8 = rng.integers(0, 256, (N, M)).astype(np.float64)
+    rgba = np.dstack([rng.integers(0, 256, (N, M, 3)).astype(np.float64),
+                      alpha8])
+    u12 = photo_mod.photo_filter.to_uint12(
+        rgba, output="no", alpha_scale=photo_mod.MAX_UINT[12] / 255.0)
+    assert np.array_equal(
+        u12[..., 3], np.floor(alpha8 * photo_mod.MAX_UINT[12] / 255 + 0.5)), \
+        "alpha_scale не перевёл альфу в 12-битную шкалу"
+    u8 = photo_mod.photo_filter.to_uint8(
+        u12, output="no", alpha_scale=255.0 / photo_mod.MAX_UINT[12])
+    assert np.array_equal(u8[..., 3], alpha8), \
+        "обратный пересчёт альфы 12 -> 8 бит не вернул исходные значения"
+    # без alpha_scale альфа остаётся в исходной шкале (old behavior)
+    same = photo_mod.photo_filter.to_uint12(rgba, output="no")
+    assert np.array_equal(same[..., 3], alpha8), \
+        "alpha_scale по умолчанию изменил альфу"
+
+
+def _png_chunks(path):
+    """Разобрать чанки PNG в словарь {тег: данные}."""
+    data = open(path, "rb").read()
+    assert data.startswith(photo_mod.PNG_SIGNATURE)
+    pos = 8
+    out = {}
+    while pos + 12 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        tag = bytes(data[pos + 4:pos + 8])
+        payload = bytes(data[pos + 8:pos + 8 + length])
+        out[tag] = payload
+        pos += 12 + length
+    return out
+
+
+def test_png16_embeds_srgb_and_gama():
+    """16-битный цветной PNG несёт sRGB (intent=0), gAMA=45455 и sBIT
+    (W3C PNG 3rd ed. §11.3.2) — сторонний декодер восстановит значения."""
+    with tempfile.TemporaryDirectory() as d:
+        for bits, channels in ((10, 3), (12, 4), (16, 3)):
+            path = os.path.join(d, f"c{bits}_{channels}.png")
+            photo_mod.write_rgb(path, np.zeros((4, 4, channels), np.uint16),
+                                bits=bits)
+            chunks = _png_chunks(path)
+            assert chunks.get(b"sRGB") == b"\x00", \
+                "sRGB chunk отсутствует или intent != 0 (perceptual)"
+            assert chunks.get(b"gAMA") == struct.pack(">I", 45455), \
+                "gAMA=45455 отсутствует"
+            assert chunks.get(b"sBIT") == bytes([bits] * channels), \
+                (f"{bits} бит, {channels} канала: sBIT "
+                 f"{chunks.get(b'sBIT')!r}")
+            with open(path, "rb") as handle:
+                tags = [tag for tag, _ in photo_mod._png_chunks(
+                    handle.read())]
+            before = tags.index(b"IDAT")
+            order_ok = all(tags.index(tag) < before
+                           for tag in (b"sRGB", b"gAMA", b"sBIT"))
+            assert order_ok, "sRGB/gAMA/sBIT должны идти до IDAT"
+            # Pillow читает служебные чанки (gAMA — как дробную гамму)
+            with Image.open(path) as picture:
+                assert picture.info.get("srgb") == 0, "Pillow не видит sRGB"
+                assert abs(picture.info.get("gamma") - 0.45455) < 1e-9, \
+                    "Pillow не видит gAMA 45455"
+
+
+def test_write_gray_16bit_embeds_sbit_and_gama():
+    """16-битный серый PNG несёт sBIT и gAMA (Pillow их не пишет)."""
+    with tempfile.TemporaryDirectory() as d:
+        for bits in (10, 12, 16):
+            path = os.path.join(d, f"g{bits}.png")
+            photo_mod.write_gray(path, np.zeros((4, 4), np.uint16), bits=bits)
+            chunks = _png_chunks(path)
+            assert chunks.get(b"sBIT") == bytes([bits]), \
+                f"{bits} бит: sBIT серый != {bytes([bits])!r}"
+            assert chunks.get(b"gAMA") == struct.pack(">I", 45455), \
+                "gAMA=45455 отсутствует в сером PNG"
+            assert b"sRGB" not in chunks, \
+                "sRGB chunk в сером PNG не нужен"
+
+
+def test_read_rgb_16bit_rejects_bad_crc():
+    """CRC32 каждого чанка проверяется (PNG spec §5.5)."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "c.png")
+        photo_mod.write_rgb(path, np.zeros((4, 4, 3), np.uint16), bits=16)
+        data = bytearray(open(path, "rb").read())
+        pos = 8
+        while pos + 12 <= len(data):
+            length = struct.unpack(">I", bytes(data[pos:pos + 4]))[0]
+            tag = bytes(data[pos + 4:pos + 8])
+            if tag == b"IDAT":
+                data[pos + 8] ^= 0xFF
+                break
+            pos += 12 + length
+        with open(path, "wb") as handle:
+            handle.write(data)
+        assert _raises(ValueError, photo_mod.read_rgb, path, 16), \
+            "испорченный CRC не пойман"
+
+
+def test_read_rgb_16bit_rejects_bad_dimensions():
+    """IHDR: нулевые и гигантские размеры отклоняются до распаковки."""
+    with tempfile.TemporaryDirectory() as d:
+        for width, height, label in ((0, 4, "0x4"), (4, 0, "4x0"),
+                                      (20000, 20000, "20000x20000")):
+            path = os.path.join(d, f"c{label}.png")
+            header = struct.pack(">IIBBBBB", width, height, 16, 2, 0, 0, 0)
+            crc = struct.pack(">I", zlib.crc32(b"IHDR" + header) & 0xFFFFFFFF)
+            with open(path, "wb") as handle:
+                handle.write(photo_mod.PNG_SIGNATURE
+                             + struct.pack(">I", len(header)) + b"IHDR"
+                             + header + crc)
+            assert _raises(ValueError, photo_mod.read_rgb, path, 16), \
+                f"{label}: размер принят"
+
+
+def test_srgb_output_matches_iec_61966():
+    """Режим srgb: точная кусочно-линейная функция IEC 61966-2-1,
+    а не приближение гаммы 2.2."""
+    values = np.array([[0.0, 0.0031308], [0.5, 1.0]])
+    got = photo_mod.photo_filter.to_uint8(values, output="srgb",
+                                          low=0, high=100)
+    reference = np.array([[0.0, 12.92 * 0.0031308],
+                          [1.055 * 0.5 ** (1 / 2.4) - 0.055, 1.0]]) * 255
+    expected = np.floor(reference + 0.5).astype(np.uint8)
+    assert np.array_equal(got, expected), \
+        f"srgb: {got} != {expected}"
+    # Монотонность и границы
+    ramp = np.linspace(0, 1, 256).reshape(16, 16)
+    out = photo_mod.photo_filter.to_uint8(ramp, output="srgb",
+                                          low=0, high=100)
+    flat = out.reshape(-1)
+    assert flat[0] == 0 and flat[-1] == 255
+    assert np.all(np.diff(flat.astype(int)) >= 0), "srgb не монотонен"
+    # Параметр gamma этому режиму не принадлежит
+    assert _raises(ValueError, photo_mod.photo_filter.to_uint8,
+                   values, output="srgb", gamma=2.2)
+
+
+def test_to_uint_handles_nan_and_inf():
+    """IEEE 754: NaN/Inf не вызывают UB при astype — обрабатываются явно."""
+    values = np.array([[np.nan, np.inf], [-np.inf, 100.0]])
+    out = photo_mod.photo_filter.to_uint8(values, output="no")
+    assert out[0, 0] == 0, "NaN → 0"
+    assert out[0, 1] == 255, "+Inf → максимум"
+    assert out[1, 0] == 0, "-Inf → 0"
+    assert out[1, 1] == 100, "нормальное значение сохранено"
+    out16 = photo_mod.photo_filter.to_uint16(values, output="no")
+    assert out16[0, 1] == 65535
+    # Альфа с NaN
+    rgba = np.zeros((2, 2, 4), dtype=np.float64)
+    rgba[..., 3] = np.nan
+    out_a = photo_mod.photo_filter.to_uint8(rgba, output="no")
+    assert np.all(out_a[..., 3] == 0), "NaN в альфе → 0"
+
+
+def test_read_applies_exif_orientation():
+    """EXIF orientation (CIPA DC-008, тег 274): кадр поворачивается."""
+    rng = np.random.default_rng(30)
+    values = (rng.integers(1, 256, (6, 10, 3))).astype(np.uint8)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "o.png")
+        exif = Image.Exif()
+        exif[274] = 6  # 90° CW
+        Image.fromarray(values, "RGB").save(path, exif=exif)
+        rgb = photo_mod.read_rgb(path)
+        expected = np.rot90(values, k=-1).astype(np.float64)
+        assert rgb.shape == expected.shape, \
+            f"{rgb.shape} != {expected.shape}"
+        assert np.array_equal(rgb, expected), \
+            "EXIF orientation не применён"
+        gray = photo_mod.read_gray(path)
+        assert gray.shape == expected.shape[:2], \
+            f"gray shape {gray.shape}"
+
+
+def test_write_gray_rejects_wrong_dtype_for_8bit():
+    """write_gray(bits=8) требует uint8 — как write_rgb: без усечения
+    дробных значений и старших байтов 16-битного кадра."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "g.png")
+        assert _raises(ValueError, photo_mod.write_gray, path,
+                       np.zeros((4, 4), np.float64)), "float64 принят"
+        assert _raises(ValueError, photo_mod.write_gray, path,
+                       np.zeros((4, 4), np.uint16)), "uint16 принят"
+        photo_mod.write_gray(path, np.zeros((4, 4), np.uint8))
 
 
 def test_color_filter_shape_and_dtype():
@@ -1031,6 +1409,37 @@ def test_wb_uniform_compression():
         f"uniform=0.6 не сжал std: {stds[0.6]:.5f} vs {stds[1.0]:.5f}"
     assert stds[0.9] < stds[1.0] * 1.1, \
         f"uniform=0.9 не сжал std: {stds[0.9]:.5f} vs {stds[1.0]:.5f}"
+
+
+def test_wb_uniform_preserves_chroma():
+    """uniform сжимает неравномерность света, но не обесцвечивает кадр.
+
+    Прошлая реализация умножала все lf_gain на uniform: вместе с
+    вариацией света сжималась и сама WB-коррекция, и цветные объекты
+    уходили в серый. Проверяем, что насыщенность цветной области
+    падает не сильнее, чем в (1 - uniform) раз.
+    """
+    img, mask = _wb_frame()
+    # цветное пятно внутри ROI: сильный хроматический сдвиг
+    img = img.copy()
+    img[20:28, 20:28] = np.array([240, 40, 40])
+
+    def sat(arr):
+        a = np.asarray(arr, np.float64)
+        mx, mn = a.max(axis=2), a.min(axis=2)
+        return np.where(mx > 0, (mx - mn) / np.maximum(mx, 1), 0.0)
+
+    spot = np.zeros(img.shape[:2], dtype=bool)
+    spot[20:28, 20:28] = True
+
+    out1 = processing.white_balance(img, mask, uniform=1.0, hf_gain=0.0,
+                                    d0=8.0)
+    out6 = processing.white_balance(img, mask, uniform=0.6, hf_gain=0.0,
+                                    d0=8.0)
+    s1, s6 = sat(out1)[spot].mean(), sat(out6)[spot].mean()
+    assert s1 > 0.5, f"пятно изначально не цветное: sat={s1:.3f}"
+    assert s6 > s1 * 0.5, \
+        f"uniform=0.6 обесцветил кадр: sat {s1:.3f} → {s6:.3f}"
 
 
 def test_wb_preserves_detail_contrast():

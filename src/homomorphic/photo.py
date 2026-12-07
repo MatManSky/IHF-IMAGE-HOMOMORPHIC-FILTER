@@ -1,29 +1,52 @@
 """
 Модуль для обработки фотографий
 
-    1. читает и записывает файл с фотографией в формате PNG/JPEG — read_gray,
-       write_gray для ч/б кадра и read_rgb, write_rgb для цветного;
+     1. читает и записывает файл с фотографией в формате PNG/JPEG — read_gray,
+        write_gray — кадр в оттенках серого; read_rgb, write_rgb — цветной;
+        оба принимают bits=8/10/12/16. 10/12-битного режима у PNG нет, поэтому
+        такие значения кладутся старшими битами 16-битного контейнера.
+        При чтении применяется EXIF orientation (CIPA DC-008, тег 274):
+        фотоаппараты хранят кадр повёрнутым, а ориентацию пишут в метаданные.
     2. поднимает яркость пикселов до MIN_VALUE, так как log2(0) не определён;
     3. exp2 после усиления ВЧ даёт значения далеко за 255, а в файл нужен
        фиксированный диапазон — to_uint8, to_uint10, to_uint12, to_uint16
        переводят значения в 0..2^bits-1 способом _output_types (по умолчанию
-       линейная растяжка);
+       линейная растяжка; есть точный sRGB-перенос IEC 61966-2-1);
     4. по желанию убирает шум готового кадра — denoise (билатерный фильтр),
        выключен по умолчанию;
-    5. метод process() объединяет вcю обработку (вход → apply → to_uintN)
+    5. метод process() объединяет всю обработку (вход → apply → to_uintN)
        с гибким размещением denoise: off/before/after/before_and_after,
        чтобы можно было сравнивать влияние фильтра до и после
        гомоморфного преобразования.
 
 Кадр дополняется до степени двойки (pad="reflect" по умолчанию), так как
 это нужно для БПФ по методу Кули-Тьюки.
+
+Ссылки:
+ 1. W3C. Portable Network Graphics (PNG) Specification, Third Edition.
+    W3C Recommendation, 24 June 2025.
+    https://www.w3.org/TR/2025/REC-png-3-20250624/;
+ 2. IEC 61966-2-1:1999. Multimedia systems and equipment — Colour
+    measurement and management — Part 2-1: Colour management — Default
+    RGB colour space — sRGB;
+ 3. CIPA DC-008-2012. Exchangeable image file format for digital still
+    cameras: Exif Version 2.3. Camera & Imaging Products Association,
+    2012;
+ 4. IEEE Std 754-2019. IEEE Standard for Floating-Point Arithmetic.
+    New York: IEEE, 2019;
+ 5. Tomasi C., Manduchi R. Bilateral Filtering for Gray and Color
+    Images // Proc. IEEE Intl. Conf. on Computer Vision. 1998.
+    P. 839–846;
+ 6. Muratbekova M. et al. Color Models in Image Processing: A Review
+    and Experimental Comparison. arXiv:2510.00584, 2025.
 """
 
-
 import inspect
+import struct
+import zlib
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from . import filtration
 from .color_filter import (CHANNELS, rgb_to_ycbcr, ycbcr_to_rgb)
@@ -39,9 +62,20 @@ GAMMA_DEFAULT = 2.2
 
 # Разрядность вывода: bits -> верх диапазона 0..MAX_UINT[bits].
 # 10- и 12-битного PNG нет, поэтому dtype для таких — uint16.
-# 16-битные TIFF и JPEG 2000 поддерживаются без проблем.
+# 16-битные TIFF и JPEG 2000 поддерживаются.
 MAX_UINT = {8: 255, 10: 1023, 12: 4095, 16: 65535}
 BITS_DEFAULT = 8
+
+# Лимит пикселей при чтении 16-битного PNG.
+# PNG spec §13.3; Pillow MAX_IMAGE_PIXELS по умолчанию ≈ 89 Мп.
+# 2^28 ≈ 268 Мп (16K×16K) — с запасом для научных изображений.
+MAX_PIXELS = 2**28
+
+# PNG ancillary chunks для корректной цветовой интерпретации:
+# sRGB — W3C PNG 3rd ed. §11.3.2.5 (rendering intent 0 = perceptual,
+# для фотографий); gAMA 45455 — рекомендуется spec для совместимости
+_SRGB_RENDERING_INTENT = bytes([0])  # 0 = perceptual
+_GAMA_CHUNK = struct.pack(">I", 45455)
 
 
 def read_gray(path, bits: int = BITS_DEFAULT) -> np.ndarray:
@@ -51,9 +85,14 @@ def read_gray(path, bits: int = BITS_DEFAULT) -> np.ndarray:
             f"Неизвестная разрядность: {bits}. Доступные: {sorted(MAX_UINT)}."
         )
     with Image.open(path) as picture:
+        # EXIF orientation (CIPA DC-008): фотоаппараты/телефоны хранят
+        # кадр повёрнутым, а ориентацию пишут в тег 274. Применяем её,
+        # иначе фильтр обработает повёрнутый кадр и сохранит без тега.
+        container = picture.format
+        picture = ImageOps.exif_transpose(picture)
         if picture.mode == "I;16":
             values = np.asarray(picture, dtype=np.uint16)
-            if picture.format == "PNG" and bits < 16:
+            if container == "PNG" and bits < 16:
                 values = values >> (16 - bits)
             values = values.astype(np.float64)
         else:
@@ -71,63 +110,314 @@ def write_gray(path, values: np.ndarray, bits: int = BITS_DEFAULT) -> None:
     Параметры:
         path: путь к файлу (расширение выбирает контейнер)
         values: результат to_uint8 (uint8) или to_uint10/to_uint12/to_uint16
-        bits: разрядность значений values — 8, 12 или 16
+        bits: разрядность значений values — 8, 10, 12 или 16
     """
     if bits not in MAX_UINT:
         raise ValueError(
             f"Неизвестная разрядность: {bits}. Доступные: {sorted(MAX_UINT)}."
         )
     if bits == 8:
+        values = np.asarray(values)
+        if values.dtype != np.uint8:
+            raise ValueError(
+                f"Кадр записывается в 8 бит, передан dtype {values.dtype}: "
+                f"нужен photo_filter.to_uint8"
+            )
         Image.fromarray(values, mode="L").save(path)
         return
-    values = np.clip(np.asarray(values), 0, MAX_UINT[bits]).astype(np.uint16)
     if str(path).upper().endswith(SHIFT_TO_TOP):
-        values = values << (16 - bits)
+        _png_write_16(path, values, bits)
+        return
+    values = np.clip(np.asarray(values), 0, MAX_UINT[bits]).astype(np.uint16)
     Image.fromarray(values).save(path)
 
 
 # Режимы с альфа-каналом
 _ALPHA_MODES = ("RGBA", "RGBa", "LA", "La", "PA")
 
+# PNG: сигнатура и соответствие «число каналов -> тип цвета» Truecolour.
+# Цветной PNG высоких разрядностей бывает только 16-битным (8 или 16 в
+# спецификации), 10/12 бит кладутся старшими битами контейнера.
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_COLOR_TYPE = {CHANNELS: 2, CHANNELS + 1: 6}
+_PNG_CHANNELS = {2: CHANNELS, 6: CHANNELS + 1}
 
-def read_rgb(path) -> np.ndarray:
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    # Собрать чанк PNG: длина (4), тег (4), данные, CRC32 тега и данных
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def _png_write_16(path, values: np.ndarray, bits: int) -> None:
+    """
+    Записать кадр в 16-битный PNG: (n, m) — Greyscale, (n, m, 3) —
+    Truecolour, (n, m, 4) — Truecolour+Alpha. 10/12 бит кладутся
+    старшими битами 16-битного контейнера.
+
+    Служебные чанки (W3C PNG 3rd ed. §11.3.2):
+        sBIT — число значащих битов; по §13.12 любой декодер восстановит
+               исходные 10/12-битные значения сдвигом вправо;
+        gAMA 45455 — степенная передаточная характеристика sRGB;
+        sRGB (rendering intent 0 = perceptual) — для цветовых типов,
+               spec рекомендует писать его вместе с gAMA.
+
+    IDAT сжимается построчно через compressobj: в памяти не удерживается
+    одновременно весь несжатый поток и сжатые данные (spec §12.10).
+    """
+    arr = np.clip(np.asarray(values), 0, MAX_UINT[bits]).astype(np.uint16)
+    if bits < 16:
+        arr = arr << (16 - bits)
+    if arr.ndim == 2:
+        height, width = arr.shape
+        channels, color_type = 1, 0
+    else:
+        height, width, channels = arr.shape
+        color_type = _PNG_COLOR_TYPE[channels]
+    compressor = zlib.compressobj(6)
+    parts = []
+    for y in range(height):
+        line = np.empty(1 + width * channels * 2, dtype=np.uint8)
+        line[0] = 0                      # фильтр None
+        line[1:] = arr[y].astype(">u2").view(np.uint8).reshape(-1)
+        parts.append(compressor.compress(line.tobytes()))
+    parts.append(compressor.flush())
+    chunks = [PNG_SIGNATURE,
+              _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 16,
+                                              color_type, 0, 0, 0))]
+    if color_type in (2, 6):
+        chunks.append(_png_chunk(b"sRGB", _SRGB_RENDERING_INTENT))
+    chunks.append(_png_chunk(b"gAMA", _GAMA_CHUNK))
+    chunks.append(_png_chunk(b"sBIT", bytes([bits] * channels)))
+    chunks.append(_png_chunk(b"IDAT", b"".join(parts)))
+    chunks.append(_png_chunk(b"IEND", b""))
+    with open(path, "wb") as handle:
+        handle.write(b"".join(chunks))
+
+
+def _png_chunks(data: bytes):
+    # Перебрать чанки PNG: (тег, данные); сигнатура уже проверена
+    pos = len(PNG_SIGNATURE)
+    while pos + 12 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        end = pos + 12 + length
+        if end > len(data):
+            raise ValueError("PNG повреждён: чанк выходит за конец файла")
+        tag = data[pos + 4:pos + 8]
+        payload = data[pos + 8:pos + 8 + length]
+        stored_crc = struct.unpack(">I", data[pos + 8 + length:
+                                              pos + 12 + length])[0]
+        computed_crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        if stored_crc != computed_crc:
+            tag_ascii = tag.decode("ascii", errors="replace")
+            raise ValueError(
+                f"PNG повреждён: CRC чанка «{tag_ascii}» не совпадает")
+        yield tag, payload
+        pos = end
+
+
+def _png_unfilter(raw: bytes, height: int, width: int,
+                  channels: int) -> np.ndarray:
+    """
+    Отменить построчные PNG-фильтры (типы 0-4), вернуть байты (h, stride).
+    """
+    stride = width * channels * 2
+    expected = height * (stride + 1)
+    if len(raw) != expected:
+        raise ValueError(
+            f"PNG повреждён: распаковано {len(raw)} байт, "
+            f"ожидалось {expected}")
+    lines = np.frombuffer(raw, dtype=np.uint8).reshape(height, stride + 1)
+    out = np.zeros((height, stride), dtype=np.uint8)
+    prev = np.zeros(stride, dtype=np.int64)
+    bpp = channels * 2
+    for y in range(height):
+        filt = int(lines[y, 0])
+        line = lines[y, 1:].astype(np.int64)
+        if filt == 0:                      # None
+            cur = line
+        elif filt == 1:                    # Sub
+            cur = line.copy()
+            for start in range(bpp):
+                cur[start::bpp] = np.cumsum(cur[start::bpp]) & 0xFF
+        elif filt == 2:                    # Up
+            cur = (line + prev) & 0xFF
+        elif filt in (3, 4):               # Average / Paeth
+            cur = line.copy()
+            for start in range(bpp):
+                col = cur[start::bpp].tolist()
+                up = prev[start::bpp].tolist()
+                left = upleft = 0
+                if filt == 3:
+                    for j, raw in enumerate(col):
+                        left = (raw + ((left + up[j]) >> 1)) & 0xFF
+                        col[j] = left
+                else:
+                    for j, raw in enumerate(col):
+                        up_j = up[j]
+                        p = left + up_j - upleft
+                        pa = abs(p - left)
+                        pb = abs(p - up_j)
+                        pc = abs(p - upleft)
+                        if pa <= pb and pa <= pc:
+                            pred = left
+                        elif pb <= pc:
+                            pred = up_j
+                        else:
+                            pred = upleft
+                        left = (raw + pred) & 0xFF
+                        col[j] = left
+                        upleft = up_j
+                cur[start::bpp] = col
+        else:
+            raise ValueError(f"PNG: неизвестный тип фильтра {filt}")
+        out[y] = cur.astype(np.uint8)
+        prev = out[y].astype(np.int64)
+    return out
+
+
+def _png_read_color16(path, bits: int) -> np.ndarray:
+    """
+    Прочитать 16-битный цветной PNG (Truecolour / Truecolour+Alpha) точно.
+
+    Pillow отдаёт 16-битный RGB как 8-битный (старшие байты), поэтому
+    контейнер разбирается здесь: IHDR, IDAT, снятие фильтров, отсчёты
+    big-endian. При bits < 16 значения сдвигаются вправо на ``16 - bits``
+    — обратно к записи через _png_write_color16.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if not data.startswith(PNG_SIGNATURE):
+        raise ValueError(f"{path}: не PNG-файл")
+    header = None
+    idat = []
+    for tag, payload in _png_chunks(data):
+        if tag == b"IHDR":
+            if len(payload) != 13:
+                raise ValueError(f"{path}: IHDR неверной длины")
+            header = struct.unpack(">IIBBBBB", payload)
+        elif tag == b"IDAT":
+            idat.append(payload)
+        elif tag == b"IEND":
+            break
+    if header is None:
+        raise ValueError(f"{path}: в PNG нет IHDR")
+    width, height, depth, color_type, _, _, interlace = header
+    # Декодер должен защищаться от огромных размеров до распаковки IDAT
+    if width == 0 or height == 0:
+        raise ValueError(
+            f"{path}: размер {width}×{height} недопустим (нули запрещены)")
+    if width * height > MAX_PIXELS:
+        raise ValueError(
+            f"{path}: {width}×{height} = {width * height} пикселов "
+            f"превышает лимит {MAX_PIXELS}")
+    if depth != 16:
+        raise ValueError(
+            f"{path}: bit depth {depth}, ожидается 16 "
+            f"(10/12 бит хранятся в 16-битном контейнере)")
+    if color_type not in _PNG_CHANNELS:
+        raise ValueError(
+            f"{path}: color type {color_type}, ожидается 2 (RGB) "
+            f"или 6 (RGBA)")
+    if interlace != 0:
+        raise ValueError(f"{path}: Adam7 interlace не поддерживается")
+    channels = _PNG_CHANNELS[color_type]
+    try:
+        raw = zlib.decompress(b"".join(idat))
+    except zlib.error as exc:
+        raise ValueError(f"{path}: IDAT не распаковывается ({exc})") from exc
+    unfiltered = _png_unfilter(raw, height, width, channels)
+    values = unfiltered.view(">u2").reshape(height, width, channels)
+    if bits < 16:
+        values = values >> (16 - bits)
+    return values.astype(np.float64)
+
+
+def read_rgb(path, bits: int = BITS_DEFAULT) -> np.ndarray:
     """
     Прочитать цветной кадр float64: (n, m, 3) или (n, m, 4).
 
     Источник с альфой (RGBA, LA, PA, палитра с прозрачностью) приводится
     к RGBA — альфа сохраняется четвёртым каналом и не меняется.
+
+    Параметры:
+        path: путь к файлу
+        bits: разрядность значений — 8 (по умолчанию) или 10/12/16 для
+              16-битного PNG: 10/12 бит снимаются сдвигом с верхних битов,
+              как их кладёт write_rgb. 8-битные файлы читаются как есть
+              (0..255) при любой разрядности; для 10/12/16 требуется
+              цветной 16-битный PNG, иначе ValueError.
+
+    Исключения:
+        ValueError: bits вне 8/10/12/16 или файл не 16-битный цветной PNG
     """
-    with Image.open(path) as picture:
-        has_alpha = (
-            picture.mode in _ALPHA_MODES or "transparency" in picture.info
+    if bits not in MAX_UINT:
+        raise ValueError(
+            f"Неизвестная разрядность: {bits}. Доступные: {sorted(MAX_UINT)}."
         )
-        mode = "RGBA" if has_alpha else "RGB"
-        values = np.asarray(picture.convert(mode), dtype=np.float64)
+    if bits > 8:
+        with open(path, "rb") as handle:
+            signature = handle.read(len(PNG_SIGNATURE))
+        if signature != PNG_SIGNATURE:
+            raise ValueError(
+                f"{path}: {bits}-битный цвет читается только из PNG "
+                f"(в других контейнерах Pillow отдаёт 8 бит на канал)")
+        values = _png_read_color16(path, bits)
+    else:
+        with Image.open(path) as picture:
+            picture = ImageOps.exif_transpose(picture)
+            has_alpha = (
+                picture.mode in _ALPHA_MODES or "transparency" in picture.info
+            )
+            mode = "RGBA" if has_alpha else "RGB"
+            values = np.asarray(picture.convert(mode), dtype=np.float64)
     values[..., :3] = np.maximum(values[..., :3], MIN_VALUE)
     return values
 
 
-def write_rgb(path, values: np.ndarray) -> None:
+def write_rgb(path, values: np.ndarray,
+              bits: int = BITS_DEFAULT) -> None:
     """
-    Записать цветной кадр uint8: (n, m, 3) как RGB, (n, m, 4) как RGBA.
+    Записать цветной кадр: (n, m, 3) как RGB, (n, m, 4) как RGBA.
 
     Альфа-канал без изменений — прозрачность сохраняется. Контейнер
     должен поддерживать альфу: PNG и TIFF — да, JPEG — нет.
+
+    Параметры:
+        path: путь к файлу (10/12/16 бит пишутся только в .png)
+        values: кадр после to_uintN: uint8 для bits=8, uint16 для bits>8
+        bits: разрядность значений — 8, 10, 12 или 16.
+
+    Исключения:
+        ValueError: неверная форма, bits вне 8/10/12/16, dtype не uint8
+                    при bits=8 или bits>8 вне PNG
     """
+    if bits not in MAX_UINT:
+        raise ValueError(
+            f"Неизвестная разрядность: {bits}. Доступные: {sorted(MAX_UINT)}."
+        )
     values = np.asarray(values)
     if values.ndim != 3 or values.shape[2] not in (CHANNELS, CHANNELS + 1):
         raise ValueError(
             f"Ожидается кадр (n, m, {CHANNELS}) или "
             f"(n, m, {CHANNELS + 1}), получена форма {values.shape}"
         )
-    if values.dtype != np.uint8:
+    if bits == 8:
+        if values.dtype != np.uint8:
+            raise ValueError(
+                f"Цветной кадр записывается в 8 бит,"
+                f"передан dtype {values.dtype}: "
+                f"нужен photo_filter.to_uint8"
+            )
+        mode = "RGBA" if values.shape[2] == CHANNELS + 1 else "RGB"
+        Image.fromarray(values, mode=mode).save(path)
+        return
+    if not str(path).upper().endswith(SHIFT_TO_TOP):
         raise ValueError(
-            f"Цветной кадр записывается в 8 бит,"
-            f"передан dtype {values.dtype}: "
-            f"нужен photo_filter.to_uint8"
+            f"{path}: {bits}-битный цвет пишется только в PNG "
+            f"(Pillow не умеет 16-битный RGB других контейнеров)"
         )
-    mode = "RGBA" if values.shape[2] == CHANNELS + 1 else "RGB"
-    Image.fromarray(values, mode=mode).save(path)
+    _png_write_16(path, values, bits)
 
 
 def _limits(values: np.ndarray, low: float,
@@ -184,20 +474,38 @@ def _gamma_stretch(values: np.ndarray, maximum: float,
     return maximum * np.power(normalized, 1.0 / gamma)
 
 
+def _srgb_stretch(values: np.ndarray, maximum: float,
+                  low: float = None, high: float = None) -> np.ndarray:
+    # Перенос в sRGB по IEC 61966-2-1: кусочно-линейная функция
+    # (линейный сегмент в тенях + степень 2.4), а не чистая гамма 2.2
+    lo, hi = _limits(values, low, high)
+    if hi <= lo:
+        return values
+    normalized = np.clip((values - lo) / (hi - lo), 0.0, 1.0)
+    srgb = np.where(
+        normalized <= 0.0031308,
+        12.92 * normalized,
+        1.055 * np.power(normalized, 1.0 / 2.4) - 0.055,
+    )
+    return maximum * srgb
+
+
 _output_types = {
     "no": _no_stretch,
     "percentile": _percentile_stretch,
     "percentile_ycbcr": _percentile_ycbcr_stretch,
     "gamma": _gamma_stretch,
+    "srgb": _srgb_stretch,
 }
 
 OUTPUT_DEFAULT = "percentile"
 
 
 def _to_uint(values: np.ndarray, bits: int, output: str,
-             **params) -> np.ndarray:
+             alpha_scale: float = 1.0, **params) -> np.ndarray:
     # Общий перевод результата фильтра в bits бит (0..MAX_UINT[bits]).
-    # Растяжка считается по цветовым каналам
+    # Растяжка считается по цветовым каналам; alpha_scale пересчитывает
+    # разрядность альфа-канала (например, 257 для 8 -> 16 бит)
     source = np.asarray(values)
     alpha = None
     if source.ndim == 3 and source.shape[2] == CHANNELS + 1:
@@ -224,11 +532,16 @@ def _to_uint(values: np.ndarray, bits: int, output: str,
     maximum = float(MAX_UINT[bits])
     scaled = policy_of(np.asarray(source, dtype=np.float64), maximum,
                        **params)
+    # IEEE 754: NaN/Inf не должны попадать в astype (поведение
+    # неопределено). NaN -> 0, +Inf -> максимум шкалы, -Inf -> 0.
+    scaled = np.nan_to_num(scaled, nan=0.0, posinf=maximum, neginf=0.0)
     clipped = np.clip(np.floor(scaled + 0.5), 0, maximum)
     result = clipped.astype(np.uint8 if bits == 8 else np.uint16)
     if alpha is not None:
-        alpha = np.clip(np.floor(np.asarray(alpha, dtype=np.float64) + 0.5),
-                        0, maximum)
+        alpha = np.nan_to_num(np.asarray(alpha, dtype=np.float64) *
+                              alpha_scale, nan=0.0, posinf=maximum,
+                              neginf=0.0)
+        alpha = np.clip(np.floor(alpha + 0.5), 0, maximum)
         result = np.concatenate(
             [result, alpha.astype(result.dtype)[..., np.newaxis]], axis=2)
     return result
@@ -404,9 +717,11 @@ class photo_filter:
             output: "percentile" — линейная растяжка (по умолчанию),
                     "percentile_ycbcr" — растяжка только по яркости Y,
                     "no" — только обрезка к 0..255,
-                    "gamma" — гамма-коррекция после нормировки к [0, 1]
+                    "gamma" — гамма-коррекция после нормировки к [0, 1],
+                    "srgb" — точный sRGB OETF (IEC 61966-2-1, кусочно-
+                        линейный: линейный сегмент в тенях + степень 2.4).
             **params: параметры выбранного режима:
-                    "percentile", "percentile_ycbcr": low, high —
+                    "percentile", "percentile_ycbcr", "srgb": low, high —
                         перцентили-отсечки;
                     "gamma": gamma, low, high.
         """

@@ -16,7 +16,7 @@ import numpy as np
 
 from . import filtration
 from .color_filter import CHANNELS, color_homomorphic_filter
-from .filter import MIN_VALUE
+from .filter import MIN_VALUE, homomorphic_filter
 
 
 def temperature_gains(temperature: float) -> tuple:
@@ -149,10 +149,10 @@ def white_balance(image: np.ndarray, mask=None, uniform: float = 1.0,
     Параметры:
         image: цветной кадр (n, m, 3) или (n, m, 4)
         mask: ROI нейтрального материала (см. white_balance_gains)
-        uniform: 0 < uniform <= 1 — дополнительное сжатие НЧ, делает свет
-                 равномернее в uniform раз. Общая яркость при этом падает
-                 пропорционально, поэтому перед записью нужна растяжка
-                 (photo_filter.to_uint8)
+        uniform: 0 < uniform <= 1 — сжать пространственную неравномерность
+                 НЧ-карты (освещённости) в uniform раз вокруг её среднего.
+                 uniform=1 — не сжимать. WB-коррекция при этом сохраняется:
+                 сжимается только вариация света, а не цвет.
         hf_gain: усиление деталей (1.0 — не трогать)
         **params: как у color_homomorphic_filter (lf_filter, hf_filter,
                   d0, order, pad, window)
@@ -170,10 +170,31 @@ def white_balance(image: np.ndarray, mask=None, uniform: float = 1.0,
             f"(1 — не сжимать неравномерность света)"
         )
     gains = white_balance_gains(image, mask)
-    if uniform != 1.0:
-        gains = tuple(uniform * g for g in gains)
-    f = color_homomorphic_filter(lf_gain=gains, hf_gain=hf_gain, **params)
-    return f.apply(image)
+    if uniform == 1.0:
+        f = color_homomorphic_filter(lf_gain=gains, hf_gain=hf_gain,
+                                     **params)
+        return f.apply(image)
+
+    # uniform < 1: сжать вариацию НЧ вокруг среднего, сохранив цвет
+    rgb, roi = _frame_and_roi(image, mask)
+    level = np.log2(np.maximum(rgb, MIN_VALUE))
+    means = level.mean(axis=(0, 1)) if roi is None else level[roi].mean(axis=0)
+    restore = 2.0 ** ((1.0 - uniform) * float(means.mean()))
+
+    lf_filter = params.get("lf_filter", filtration.DEFAULT_LF_FILTER)
+    hf_filter = params.get("hf_filter", filtration.DEFAULT_HF_FILTER)
+    d0 = params.get("d0", filtration.D0_DEFAULT)
+    order = params.get("order", filtration.ORDER_DEFAULT)
+    pad = params.get("pad", "reflect")
+    window = params.get("window")
+
+    out = []
+    for k in range(CHANNELS):
+        core = homomorphic_filter(lf_filter, hf_filter,
+                                  uniform * gains[k], hf_gain, d0, order)
+        out.append(core.apply(rgb[..., k], pad=pad, window=window,
+                              as_float=True))
+    return np.floor(np.stack(out, axis=2) * restore + 0.5).astype(np.int64)
 
 
 def gray_world_gains(image: np.ndarray, mask=None) -> tuple:

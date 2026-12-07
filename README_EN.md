@@ -184,6 +184,45 @@ Output modes differ only in the upper bound `0..2^bits-1`; the formulas are shar
 
 For a color frame, percentiles are computed jointly across all channels.
 
+#### Color at 10/12/16 bits
+
+Color frames are written at high bit depths the same way as grayscale:
+
+```python
+from homomorphic.color_filter import color_homomorphic_filter
+from homomorphic.photo import photo_filter, read_rgb, write_rgb
+
+photo = read_rgb("examples/pic3_small.png")            # 8 bits
+f = color_homomorphic_filter(lf_gain=0.75, hf_gain=2.0,
+                             mode="ycbcr", pad="reflect")
+u12 = photo_filter.to_uint12(f.apply(photo), output="percentile_ycbcr")
+write_rgb("out12.png", u12, bits=12)                   # 16-bit PNG
+
+back = read_rgb("out12.png", bits=12)                  # values 0..4095
+```
+
+PNG has no native 10/12-bit mode: values are stored in the high bits of a
+16-bit container (as in `write_gray`), and `read_rgb(..., bits=...)` removes
+the shift. Pillow neither writes 16-bit RGB nor reads it exactly (only the
+high 8 bits), so the container is implemented in `photo.py`; high bit depths
+are available for PNG only. Alpha is kept in its source scale; when changing
+the alpha bit depth, pass the multiplier via `alpha_scale` to `to_uintN`
+(e.g. `257` for 8 → 16 bits).
+
+Files are annotated with ancillary chunks per the W3C PNG 3rd Edition
+(2025 W3C Recommendation, §11.3.2): `sBIT` records the number of significant
+bits, so any third-party decoder can recover the 10/12-bit values with a
+right shift (§13.12); `gAMA 45455` specifies the transfer characteristic,
+and color types additionally get `sRGB` (perceptual rendering intent).
+On read, the CRC32 of every chunk is verified (§5.5), IHDR dimensions and
+the pixel limit (`MAX_PIXELS`, decompression-bomb guard, §13.3) are checked.
+Reading 8-bit files applies EXIF orientation (CIPA DC-008, tag 274), so
+phone photos no longer come in rotated.
+
+The output mode `output="srgb"` implements the exact piecewise IEC
+61966-2-1 transfer function (linear toe segment + power 2.4) instead of
+the plain 2.2 gamma approximation.
+
 ### Denoising (bilateral filter)
 
 A bilateral filter is used (Tomasi & Manduchi, 1998): a neighbor's weight is
