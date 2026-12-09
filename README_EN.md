@@ -1,4 +1,4 @@
-﻿# IHF-IMAGE-HOMOMORPHIC-FILTER  
+﻿# IHF-IMAGE-HOMOMORPHIC-FILTER
 
 **English** / [Русский](README.md)
 
@@ -6,14 +6,13 @@
 
 **Version**: `python -c "import homomorphic; print(homomorphic.__version__)"`
 
-**Install**: `pip install -e .` (see [INSTALL.md](INSTALL.md))
-
-**Model**: `I = E·R` → `log₂` → F → spectrum split into LF and HF components → per-component processing → recombination → F⁻¹ → `exp₂` → rounding.
+**Install**: `pip install homomorphic` — from PyPI; `pip install -e .` — from
+source (see [INSTALL.md](INSTALL.md))
 
 **Implemented**: the basic pipeline, grayscale and color photo processing
 (per-channel, by luma ITU-R BT.601, and fully reversible via RCT),
 bilateral denoising before and/or after homomorphic filtering,
-tests and partial documentation.
+white balance, 8/10/12/16-bit output, tests and partial documentation.
 
 ![Homomorphic filter stages](docs/homomorphic_schema_en.png)
 
@@ -31,12 +30,13 @@ pip install -r requirements.txt
 
 The run and test commands below assume an activated environment
 (`python` works on every OS inside it). Details and system dependencies
-(`libgmp`, `libmpfr`, `libmpc`) — see [INSTALL.md](INSTALL.md).
+(`libgmp`, `libmpfr`, `libmpc`) — see
+[INSTALL.md](INSTALL.md).
 
 ## Running
 
 ```bash
-python -m pytest tests -q         # 156 tests
+python -m pytest tests -q         # 177 tests
 python examples/bw_image.py       # Grayscale photo
 python examples/color_image_ycbcr.py # Color photo (YCbCr)
 python examples/color_image.py    # Color photo (RGB)
@@ -171,13 +171,13 @@ The result of `apply` is not bounded to `0..255`, so conversion is required befo
 | `"percentile_ycbcr"` | Stretch by luma Y (for `"ycbcr"`/`"rct"` modes) |
 | `"no"` | Clipping only (filter already performs rounding) |
 | `"gamma"` | Gamma correction after normalization to `[0, 1]` |
-
-Full parameter details — see [docs/filter_recomend.md](docs/filter_recomend.md).
+| `"srgb"` | Exact IEC 61966-2-1 transfer function (linear toe + power 2.4) |
 
 ```python
 photo_filter.to_uint8(filtered)                                    # percentile stretch
 photo_filter.to_uint8(filtered, output="no")                       # keep values as-is
 photo_filter.to_uint8(filtered, output="gamma", gamma=1.8, low=0.5, high=99.5)
+photo_filter.to_uint8(filtered, output="srgb")                     # standard sRGB tone curve
 ```
 
 Output modes differ only in the upper bound `0..2^bits-1`; the formulas are shared. An unknown mode, or a parameter belonging to another mode, raises `ValueError` with a list of available options.
@@ -298,7 +298,8 @@ The LPF/HPF pair must be consistent: `HP = 1 − LP` from the same family.
 
 Details: cutoff frequency `d0`, order `order`, Chebyshev passband ripple
 `ripple_db`, padding methods (`pad="zero"|"reflect"`), windows (`hann`/`tukey`),
-MIN_VALUE — see [docs/filter_recomend.md](docs/filter_recomend.md).
+MIN_VALUE — see the `homomorphic.filtration` and
+`homomorphic.photo`.
 
 ## Matrix Types
 - `E` (illumination): `const`, `sawtooth`, `triangular`, `exponential`, `slow_changes`
@@ -313,9 +314,8 @@ MIN_VALUE — see [docs/filter_recomend.md](docs/filter_recomend.md).
 | `examples/color_image.py` | `pic3_small.png` → `pic3_small_cold.png` | Color, cooler illumination: `lf_gain=(0.99, 1.0, 1.01)` |
 | `examples/color_image_ycbcr.py` | `pic3_small.png` → `pic3_small_ycbcr.png` | Color, luma-only Y (BT.601), stretch `percentile_ycbcr` |
 
-Processing schematics (dashed insets are the optional denoise: before the
-filter in the input scale, or after output in the `0..2^bits−1` scale):
-
+Processing schematics — dashed insets are the optional denoise: before the
+filter in the input scale, or after output in the `0..2^bits−1` scale:
 ![Grayscale photo](docs/photo_schema_bw_en.png)
 
 ![Color photo](docs/photo_schema_color_en.png)
@@ -369,9 +369,17 @@ References are given in their original language.
 9. Oppenheim A.V. Nonlinear Filtering of Multiplied and Convolved Signals /
    A.V. Oppenheim, R.W. Schafer, T.G. Stockham // Proceedings of the IEEE.
    1968, Vol. 56, No. 8. P. 1264–1291.
-10. Tomasi C. Bilateral Filtering for Gray and Color Images / C. Tomasi,
-    R. Manduchi // Proceedings of the IEEE International Conference on
-    Computer Vision. 1998. P. 839–846.
+ 10. Tomasi C. Bilateral Filtering for Gray and Color Images / C. Tomasi,
+     R. Manduchi // Proceedings of the IEEE International Conference on
+     Computer Vision. 1998. P. 839–846.
+ 11. W3C. Portable Network Graphics (PNG) Specification, Third Edition.
+     W3C Recommendation, 24 June 2025.
+     https://www.w3.org/TR/2025/REC-png-3-20250624/.
+ 12. IEC 61966-2-1:1999. Multimedia systems and equipment — Colour
+     measurement and management — Part 2-1: Colour management — Default RGB
+     colour space — sRGB.
+ 13. CIPA DC-008-2012. Exchangeable image file format for digital still
+     cameras: Exif Version 2.3. Camera & Imaging Products Association, 2012.
 
 ## Acknowledgments
 I thank Konstantin Frantsevich Glassman for consultations on homomorphic filtering and image processing.

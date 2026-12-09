@@ -1,19 +1,23 @@
 ﻿# IHF-IMAGE-HOMOMORPHIC-FILTER
 
+[![PyPI](https://img.shields.io/pypi/v/homomorphic.svg)](https://pypi.org/project/homomorphic/)
+[![Python](https://img.shields.io/pypi/pyversions/homomorphic.svg)](https://pypi.org/project/homomorphic/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
 **Русский** / [English](README_EN.md)
 
 ## Гомоморфная фильтрация изображений в арифметике произвольной точности
 
 **Версия:** `python -c "import homomorphic; print(homomorphic.__version__)"`
 
-**Установка:** `pip install -e .` (подробнее — [INSTALL.md](INSTALL.md))
+**Установка:** `pip install homomorphic` — из PyPI; `pip install -e .` (подробнее — [INSTALL.md](INSTALL.md))
 
 **Базовая модель:** `I = E·R` → `log₂` → F → разделение спектра на НЧ и ВЧ → обработка частей → соединение → F^-1 → `exp₂` → округление.
 
 **Реализовано:** базовая модель, обработка в оттенках серого и цветных фотографий
 (поканально, по яркости BT.601 и обратимо по RCT), билатеральный
-шумоподавляющий фильтр до и/или после гомоморфного, тесты и частично
-документация.
+шумоподавляющий фильтр до и/или после гомоморфного, баланс белого,
+вывод 8/10/12/16 бит, тесты и частично документация.
 
 ![Стадии гомоморфного фильтра](docs/homomorphic_schema.png)
 
@@ -31,12 +35,13 @@ pip install -r requirements.txt
 
 Команды запуска и тестов ниже предполагают активированное окружение
 (в котором `python` работает на всех ОС). Подробности и системные
-зависимости (`libgmp`, `libmpfr`, `libmpc`) — в [INSTALL.md](INSTALL.md).
+зависимости (`libgmp`, `libmpfr`, `libmpc`) — в
+[INSTALL.md](INSTALL.md).
 
 Запуск:
 
 ```bash
-python -m pytest tests -q           # 156 тестов
+python -m pytest tests -q           # 177 тестов
 python examples/bw_image.py         # Фотография в оттенках серого
 python examples/color_image_ycbcr.py # цветная фотография (по яркости)
 python examples/color_image.py      # цветная фотография (по цвету)
@@ -178,13 +183,16 @@ write_rgb("out.png", photo_filter.to_uint8(f.apply(photo),
 | `"percentile_ycbcr"` | растяжка по яркости Y (для режимов `"ycbcr"`/`"rct"`) |
 | `"no"` | только обрезка к диапазону |
 | `"gamma"` | гамма-коррекция после нормировки к [0, 1] |
+| `"srgb"` | точная передаточная функция IEC 61966-2-1 (линейный сегмент в тенях + степень 2.4) |
 
-Подробные параметры — в [docs/filter_recomend.md](docs/filter_recomend.md).
+
+
 ```python
 photo_filter.to_uint8(filtered)                 # растяжка по перцентилям
 photo_filter.to_uint8(filtered, output="no")    # сохранить значения как есть
 photo_filter.to_uint8(filtered, output="gamma", gamma=1.8, low=0.5, high=99.5)
 photo_filter.to_uint8(filtered, output="percentile_ycbcr")  # по яркости Y
+photo_filter.to_uint8(filtered, output="srgb")  # стандартная тоновая кривая sRGB
 ```
 
 Режимы вывода отличаются только верхней границей `0..2^bits-1`, формулы общие.
@@ -308,7 +316,7 @@ homomorphic_filter("allpass", "allpass", 1.0, 0.0).apply_info(i)
 
 Детали: частота среза `d0`, порядок `order`, неравномерность АЧХ Чебышёва
 `ripple_db`, методы дополнения (`pad="zero"|"reflect"`), окна (`hann`/`tukey`),
-MIN_VALUE — в [docs/filter_recomend.md](docs/filter_recomend.md).
+MIN_VALUE — в `homomorphic.filtration` и `homomorphic.photo`.
 
 ## Типы матриц
 
@@ -380,9 +388,17 @@ python tests/test_all.py            # то же без pytest
 9. Oppenheim A.V. Nonlinear Filtering of Multiplied and Convolved Signals /
    A.V. Oppenheim, R.W. Schafer, T.G. Stockham // Proceedings of the IEEE.
    1968, Vol. 56, No. 8. P. 1264–1291.
-10. Tomasi C. Bilateral Filtering for Gray and Color Images / C. Tomasi,
-    R. Manduchi // Proceedings of the IEEE International Conference on
-    Computer Vision. 1998. P. 839–846.
+ 10. Tomasi C. Bilateral Filtering for Gray and Color Images / C. Tomasi,
+     R. Manduchi // Proceedings of the IEEE International Conference on
+     Computer Vision. 1998. P. 839–846.
+ 11. W3C. Portable Network Graphics (PNG) Specification, Third Edition.
+     W3C Recommendation, 24 June 2025.
+     https://www.w3.org/TR/2025/REC-png-3-20250624/.
+ 12. IEC 61966-2-1:1999. Multimedia systems and equipment — Colour
+     measurement and management — Part 2-1: Colour management — Default RGB
+     colour space — sRGB.
+ 13. CIPA DC-008-2012. Exchangeable image file format for digital still
+     cameras: Exif Version 2.3. Camera & Imaging Products Association, 2012.
 
 ## Благодарности
 
