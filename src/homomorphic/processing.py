@@ -10,6 +10,8 @@ I = E·R -> log2 -> БПФ -> НЧ·lf_gain + ВЧ·hf_gain -> ОБПФ -> exp2
 
 Баланс белого: white_balance / white_balance_gains подбирают усиления НЧ
 из модели I = E·R. gray_world / gray_world_gains для сравнения.
+
+Замена освещённости по точки или на нейтральный белый: make_E.
 """
 
 import numpy as np
@@ -44,7 +46,8 @@ def shift_temperature(
     Сдвинуть температуру освещения цветного изображения.
 
     Параметры:
-        image: цветная матрица (n, m, 3), значения > 0
+        image: цветная матрица (n, m, 3), значения >= 0 (нули
+               поднимает и обнуляет на выходе сам гомоморфный фильтр)
         temperature: > 0 — холоднее, < 0 — теплее (|temperature| < 1)
         остальные: как у color_homomorphic_filter (фильтры, hf_gain,
                    d0, order, pad, window)
@@ -225,3 +228,117 @@ def balance(values: np.ndarray) -> str:
     means = [float(values[:, :, k].mean()) for k in range(3)]
     return (f"R={means[0]:6.2f} G={means[1]:6.2f} B={means[2]:6.2f}  "
             f"B-R={means[2] - means[0]:+6.2f}")
+
+
+def _split_illumination(values: np.ndarray, lf_filter: str, hf_filter: str,
+                        d0: float, order: int, pad: str, window: str):
+    # Карты E (освещённости) и R (коэффициента отражения) по каналам
+    f = homomorphic_filter(lf_filter, hf_filter, d0=d0, order=order)
+    e_maps, r_maps = [], []
+    for k in range(CHANNELS):
+        e_map, r_map = f.split(values[..., k], pad=pad, window=window)
+        e_maps.append(e_map)
+        r_maps.append(r_map)
+    return np.stack(e_maps, axis=2), np.stack(r_maps, axis=2)
+
+
+def make_E(
+    image: np.ndarray,
+    mode: str = "neutral",
+    x: int = 0,
+    y: int = 0,
+    white_level: float = 245.0,
+    mask: np.ndarray = None,
+    mask_percentile: float = 60.0,
+    lf_filter: str = "lp_gaussian",
+    hf_filter: str = "hp_gaussian",
+    d0: float = filtration.D0_DEFAULT,
+    order: int = filtration.ORDER_DEFAULT,
+    pad: str = "reflect",
+    window: str = None,
+) -> np.ndarray:
+    """
+    Заменить освещённость в кадре E на другую.
+
+    Режимы (mode):
+        "pixel"   — освещение по освещённости точки (x, y);
+        "neutral" — освещение — нейтральный белый свет.
+
+    Параметры:
+        image: цветной кадр (n, m, 3) или (n, m, 4), значения >= 0
+               (нули поднимает и обнуляет на выходе фильтр);
+               альфа-канал проходит без изменений
+        mode: "pixel" | "neutral"
+        x, y: координаты точки для режима "pixel"
+        white_level: целевой уровень белого в режиме "neutral" (0..255]
+        mask: bool (n, m) — ROI белого эталона; None — маска по перцентилю
+              яркости mask_percentile (светлые поверхности кадра)
+        mask_percentile: перцентиль яркости для маски по умолчанию
+        lf_filter, hf_filter: пара ФНЧ/ФВЧ одной семьи (по умолчанию
+              гауссовские: самый гладкий спад АЧХ)
+        d0, order, pad, window: как у homomorphic_filter
+
+    Возвращает:
+        numpy.ndarray: int64 формы входа; диапазон не ограничен 0..255,
+        поэтому перед записью нужен photo_filter.to_uint8
+
+    Исключения:
+        ValueError: кадр не цветной, неизвестный mode, точка вне кадра,
+                    white_level вне (0, 255], маска не той формы или пуста
+    """
+    values = np.asarray(image, dtype=np.float64)
+    if values.ndim != 3 or values.shape[2] not in (CHANNELS, CHANNELS + 1):
+        raise ValueError(
+            f"Ожидается цветной кадр формы (n, m, {CHANNELS}) или "
+            f"(n, m, {CHANNELS + 1}), получена форма {values.shape}"
+        )
+    if mode not in ("pixel", "neutral"):
+        raise ValueError(
+            f"Неизвестный режим make_E: '{mode}'. Доступные: "
+            "'pixel', 'neutral'."
+        )
+    if not 0.0 < white_level <= 255.0:
+        raise ValueError(
+            f"white_level={white_level}: ожидается 0 < white_level <= 255"
+        )
+    rgb = values[..., :CHANNELS]
+    n, m = rgb.shape[:2]
+
+    e_maps, r_maps = _split_illumination(rgb, lf_filter, hf_filter, d0,
+                                         order, pad, window)
+
+    if mode == "pixel":
+        if not (0 <= x < m and 0 <= y < n):
+            raise ValueError(
+                f"точка ({x},{y}) вне кадра {m}x{n}")
+        e_target = np.array([float(e_maps[y, x, k])
+                             for k in range(CHANNELS)])
+        out = e_target * r_maps
+    else:
+        # Нейтральный свет: калибровка по белому эталону (маска)
+        if mask is None:
+            gray = rgb.mean(axis=2)
+            mask = gray >= np.percentile(gray, mask_percentile)
+        roi = np.asarray(mask, dtype=bool)
+        if roi.shape != (n, m):
+            raise ValueError(
+                f"mask: ожидается форма {(n, m)}, получена {roi.shape}")
+        if not roi.any():
+            raise ValueError("mask: маска пуста — калибровать не по чему")
+        r_key = np.array([float(r_maps[..., k][roi].mean())
+                          for k in range(CHANNELS)])
+        if np.any(r_key <= 0.0):
+            raise ValueError(
+                f"эталон вырожден по каналам: R_key = {r_key.tolist()}"
+            )
+        e_target = np.array([white_level / v for v in r_key])
+        prod = e_target * r_maps
+        lum = (0.299 * prod[..., 0] + 0.587 * prod[..., 1]
+               + 0.114 * prod[..., 2])
+        out = np.repeat(lum[..., None], CHANNELS, axis=2)
+
+    out = np.floor(out + 0.5).astype(np.int64)
+    if values.shape[2] == CHANNELS + 1:
+        out = np.concatenate(
+            [out, values[..., CHANNELS:].astype(np.int64)], axis=2)
+    return out

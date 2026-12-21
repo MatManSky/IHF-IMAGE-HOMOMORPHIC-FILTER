@@ -87,7 +87,7 @@ brew install gmp mpfr libmpc
 `python`, и `python3`). Без активации на Linux/macOS используйте `python3`.
 
 ```bash
-python -m pytest tests -q           # 156 тестов
+python -m pytest tests -q           # 191 тестов
 python examples/bw_image.py         # Фотография в оттенках серого
 python examples/color_image.py      # Цветная фотография
 ```
@@ -95,7 +95,7 @@ python examples/color_image.py      # Цветная фотография
 ### Тесты
 
 ```bash
-python -m pytest tests/ -q          # 156 тестов / 156 tests
+python -m pytest tests/ -q          # 191 тестов / 191 tests
 python tests/test_all.py            # то же без pytest
 ```
 

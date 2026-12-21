@@ -41,7 +41,7 @@ pip install -r requirements.txt
 Запуск:
 
 ```bash
-python -m pytest tests -q           # 177 тестов
+python -m pytest tests -q           # 191 тестов
 python examples/bw_image.py         # Фотография в оттенках серого
 python examples/color_image_ycbcr.py # цветная фотография (по яркости)
 python examples/color_image.py      # цветная фотография (по цвету)
@@ -68,7 +68,7 @@ filtered = f.apply(i)
 ```python
 from homomorphic.photo import photo_filter, read_gray, write_gray
 
-photo = read_gray("examples/pic1.png")               # float64 (n, m), значения > 0
+photo = read_gray("examples/pic1.png")               # float64 (n, m), вкл. нули
 f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0) # pad="reflect" по умолчанию
 write_gray("out.png", f.to_uint8(f.apply(photo)))
 ```
@@ -147,6 +147,40 @@ gains = white_balance_gains(photo, mask)
 |---|---|---|
 | `None` | Весь кадр (авто-режим) | Произвольное фото, без знания сцены |
 | `bool(n, m)` | Указанные пикселы считаются нейтральными | Белый лист / серая карта на фото |
+
+### Замена освещённости (`make_E`)
+
+Функция `make_E` подставляет целевую НЧ-карту (освещённость `E`),
+сохраняя детали (`R`): `I' = E_target · R`. Работает поканально (RGB).
+
+```python
+from homomorphic.processing import make_E
+from homomorphic.photo import read_rgb, photo_filter
+
+photo = read_rgb("examples/pic3_small.png")
+
+# Освещение точки (x, y) на весь кадр
+out = make_E(photo, mode="pixel", x=452, y=484)
+
+# Нейтральный белый свет: эталон (маска яркости) -> white_level
+out = make_E(photo, mode="neutral", white_level=245.0)
+```
+
+| Режим | `E_target` | Результат |
+|---|---|---|
+| `"pixel"` | `E[y, x]` по каналам | свет точки `(x, y)` на весь кадр |
+| `"neutral"` | `white_level / R_key` по эталону | бесцветный кадр: яркость в три канала |
+
+Параметры: `mask` (ROI белого эталона; `None` — маска по перцентилю
+яркости `mask_percentile`, по умолчанию 60), `white_level` (по умолчанию
+245), фильтры `lf_filter`/`hf_filter` (по умолчанию гауссовские
+`lp_gaussian`/`hp_gaussian`), `d0`, `order`, `pad`, `window`.
+Возвращает `int64` без ограничения 0..255 — перед записью нужен
+`photo_filter.to_uint8`.
+
+Карты E и R разделяются **одним прямым БПФ на канал**: ФНЧ и ФВЧ одной
+семьи дополняют друг друга до единицы (HP = 1 − LP), поэтому вторая
+карта получается вычитанием в области log2 (`homomorphic_filter.split`).
 
 
 #### Обработка по яркости: YCbCr и RCT
@@ -305,7 +339,7 @@ write_rgb("out.png", photo_filter.to_uint8(out, output="percentile_ycbcr"))
 `apply_info` печатает все стадии обработки построчно:
 
 ```python
-homomorphic_filter("allpass", "allpass", 1.0, 0.0).apply_info(i)
+homomorphic_filter("lp_gaussian", "hp_gaussian", 0.5, 2.0).apply_info(i)
 ```
 
 ## Фильтры, дополнение, окна
@@ -315,8 +349,9 @@ homomorphic_filter("allpass", "allpass", 1.0, 0.0).apply_info(i)
 Пара ФНЧ/ФВЧ обязана быть согласованной: `HP = 1 − LP` одной семьи.
 
 Детали: частота среза `d0`, порядок `order`, неравномерность АЧХ Чебышёва
-`ripple_db`, методы дополнения (`pad="zero"|"reflect"`), окна (`hann`/`tukey`),
-MIN_VALUE — в `homomorphic.filtration` и `homomorphic.photo`.
+`ripple_db`, методы дополнения (`pad="zero"|"reflect"`), окна (`hann`/`tukey`) —
+в `homomorphic.filtration`; MIN_VALUE и компенсация неположительных пикселов —
+в `homomorphic.filter`.
 
 ## Типы матриц
 

@@ -36,7 +36,7 @@ The run and test commands below assume an activated environment
 ## Running
 
 ```bash
-python -m pytest tests -q         # 177 tests
+python -m pytest tests -q         # 191 tests
 python examples/bw_image.py       # Grayscale photo
 python examples/color_image_ycbcr.py # Color photo (YCbCr)
 python examples/color_image.py    # Color photo (RGB)
@@ -61,7 +61,7 @@ filtered = f.apply(i)
 ```python
 from homomorphic.photo import photo_filter, read_gray, write_gray
 
-photo = read_gray("examples/pic1.png")           # float64 (n, m), values > 0
+photo = read_gray("examples/pic1.png")           # float64 (n, m), zeros included
 f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0)  # pad="reflect" by default
 write_gray("out.png", f.to_uint8(f.apply(photo)))
 ```
@@ -136,6 +136,40 @@ gains = white_balance_gains(photo, mask)
 |---|---|---|
 | `None` | Whole frame (auto-mode) | Arbitrary photo, no scene knowledge |
 | `bool(n, m)` | Specified pixels are treated as neutral | White sheet / gray card in the photo |
+
+### Illumination replacement (`make_E`)
+
+`make_E` substitutes a target low-frequency map (illumination `E`) while
+keeping the details (`R`): `I' = E_target · R`. Per-channel (RGB).
+
+```python
+from homomorphic.processing import make_E
+from homomorphic.photo import read_rgb, photo_filter
+
+photo = read_rgb("examples/pic3_small.png")
+
+# Illumination of point (x, y) spread over the whole frame
+out = make_E(photo, mode="pixel", x=452, y=484)
+
+# Neutral white light: reference (brightness mask) -> white_level
+out = make_E(photo, mode="neutral", white_level=245.0)
+```
+
+| Mode | `E_target` | Result |
+|---|---|---|
+| `"pixel"` | `E[y, x]` per channel | light of point `(x, y)` over the frame |
+| `"neutral"` | `white_level / R_key` by reference | colorless frame: luma in all three channels |
+
+Parameters: `mask` (white reference ROI; `None` — brightness percentile
+mask `mask_percentile`, default 60), `white_level` (default 245), filters
+`lf_filter`/`hf_filter` (default Gaussian `lp_gaussian`/`hp_gaussian`),
+`d0`, `order`, `pad`, `window`. Returns `int64` not limited to 0..255 —
+use `photo_filter.to_uint8` before saving.
+
+E and R maps are separated by a **single forward FFT per channel**:
+LPF and HPF of the same family complement each other to unity
+(HP = 1 − LP), so the second map is obtained by subtraction in the
+log2 domain (`homomorphic_filter.split`).
 
 
 #### Luma modes: YCbCr and RCT
@@ -287,7 +321,7 @@ scale counts (15 for 8-bit, ~3850 for 16).
 ### Debugging
 `apply_info` prints every pipeline stage line by line:
 ```python
-homomorphic_filter("allpass", "allpass", 1.0, 0.0).apply_info(i)
+homomorphic_filter("lp_gaussian", "hp_gaussian", 0.5, 2.0).apply_info(i)
 ```
 
 ## Filters, Padding, Windows
@@ -297,9 +331,9 @@ Filter types (`filtration.py`): `lp_butterworth`/`hp_butterworth`,
 The LPF/HPF pair must be consistent: `HP = 1 − LP` from the same family.
 
 Details: cutoff frequency `d0`, order `order`, Chebyshev passband ripple
-`ripple_db`, padding methods (`pad="zero"|"reflect"`), windows (`hann`/`tukey`),
-MIN_VALUE — see the `homomorphic.filtration` and
-`homomorphic.photo`.
+`ripple_db`, padding methods (`pad="zero"|"reflect"`), windows (`hann`/`tukey`) —
+see `homomorphic.filtration`; MIN_VALUE and the compensation of non-positive
+pixels — see `homomorphic.filter`.
 
 ## Matrix Types
 - `E` (illumination): `const`, `sawtooth`, `triangular`, `exponential`, `slow_changes`

@@ -112,7 +112,7 @@ def check_api() -> None:
         color_filter: ["color_homomorphic_filter", "CHANNELS",
                        "rgb_to_ycbcr", "ycbcr_to_rgb"],
         processing: ["temperature_gains", "make_colder", "make_warmer",
-                     "white_balance", "gray_world",
+                     "white_balance", "gray_world", "make_E",
                      "white_balance_gains", "gray_world_gains"],
         filtration: ["DEFAULT_LF_FILTER", "D0_DEFAULT"],
         hm_filter: ["homomorphic_filter", "MIN_VALUE"],
@@ -123,6 +123,11 @@ def check_api() -> None:
                 raise AssertionError(
                     f"схема ссылается на {module.__name__}.{name}, "
                     f"а в коде такого нет")
+    # Метод split (разделение E/R одним БПФ) — опора make_E
+    if not hasattr(hm_filter.homomorphic_filter, "split"):
+        raise AssertionError(
+            "схема ссылается на homomorphic_filter.split, "
+            "а в коде такого нет")
 
     sig = inspect.signature
 

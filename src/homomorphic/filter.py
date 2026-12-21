@@ -11,7 +11,7 @@
      5. Антилогарифмирование exp2 (mpfr)
      6. Округление к ближайшему целому с допуском погрешности обработки
      7. Компенсация: пикселы, поднятые до MIN_VALUE перед log2,
-        возвращаются к исходному уровню
+         обнуляются на выходе
 
 Ссылки:
  1. Гонсалес Р. Цифровая обработка изображений / Р. Гонсалес, Р. Вудс. М.:
@@ -212,17 +212,22 @@ def _div_rows(data: list, weights: list) -> list:
     ]
 
 
+def _validate_pad(mode: str) -> None:
+    # Проверка режима дополнения (вызывается и когда БПФ пропускается
+    if mode not in _PAD_MODES:
+        raise ValueError(
+            f"Неизвестный режим дополнения: '{mode}'. "
+            f"Доступные: {sorted(_PAD_MODES)}."
+        )
+
+
 def _pad_to_power_of_two(data: list, mode: str = "zero") -> list:
     """
     Дополнить кадр до степени двойки:
     1) "zero": нулями в лог области;
     2) "reflect": зеркально, с повтором края.
     """
-    if mode not in _PAD_MODES:
-        raise ValueError(
-            f"Неизвестный режим дополнения: '{mode}'. "
-            f"Доступные: {sorted(_PAD_MODES)}."
-        )
+    _validate_pad(mode)
     rows, cols = len(data), len(data[0])
     target_rows = _next_power_of_two(rows)
     target_cols = _next_power_of_two(cols)
@@ -297,6 +302,20 @@ def _print_dataset(label: str, data) -> None:
     print()
 
 
+def _make_reporter(verbose: bool):
+    # Репортёр стадий для apply_info: печатает датасеты при verbose,
+    # нумерует шаги, иначе все вызовы — no-op
+    step = 0
+
+    def report(label: str, data) -> None:
+        nonlocal step
+        if verbose:
+            step += 1
+            _print_dataset(f"{step}. {label}", data)
+
+    return report
+
+
 class homomorphic_filter:
     """
     Пример использования:
@@ -349,23 +368,63 @@ class homomorphic_filter:
             "ripple_db": ripple_db,  # Неравномерность АЧХ Чеб-1 в пол.попус.
         }
 
-        # Суммарная АЧХ (нужна для оптимизации)
+        # Суммарная АЧХ (для оптимизации)
         self._response = None
         self._response_size = None
         self._response_parts = None
+        # Аффинная свёртка АЧХ: lf·LP + hf·HP = c0 + c1·LP (HP = 1 − LP)
+        self._resp_c0, self._resp_c1, self._lp_name = self._affine(
+            self._lf_gain, self._hf_gain)
+        # Кэш матрицы ФНЧ по размеру спектра
+        self._lp_cache: dict = {}
 
     def _lifted_pixels(self, image, mpfr_in: bool, n: int, m: int):
         # Пикселы, которые _logarithm поднимет до MIN_VALUE перед log2.
-        # numpy поднимает v < MIN_VALUE и на выходе возвращает
-        # уровень вычитанием MIN_VALUE; mpfr поднимает v <= 0 и на выходе
-        # возвращает точный ноль.
+        # Подъём только неположительных (v <= 0) — единственных значений,
+        # непригодных для log2; На выходе поднятые пикселы обнуляются.
         if mpfr_in:
             return [(i, j) for i, row in enumerate(image)
                     for j, v in enumerate(row) if v <= 0]
-        return np.asarray(image, dtype=np.float64) < MIN_VALUE
+        return np.asarray(image, dtype=np.float64) <= 0
+
+    def _affine(self, lf_gain, hf_gain) -> tuple:
+        """
+        Аффинная свёртка АЧХ: (c0, c1, имя ФНЧ), при которой
+            lf_gain·LP + hf_gain·HP = c0 + c1·LP.
+
+        Для согласованной пары lp_X/hp_X ФВЧ дополняет ФНЧ до единицы
+        (HP = 1 − LP), поэтому свёртка выражается одной матрицей LP:
+
+            lf·LP + hf·(1 − LP) = hf + (lf − hf)·LP.
+
+        Случаи allpass сводятся к тому же виду (LP = 1 либо LP другой
+        семьи). Возвращаемое имя ФНЧ — None, когда c1 = 0 (АЧХ постоянна
+        и частотная обработка не нужна).
+        """
+        lf, hf = self._lf_filter, self._hf_filter
+        if lf == "allpass" and hf == "allpass":
+            return lf_gain + hf_gain, mpfr(0), None
+        if lf == "allpass":
+            # LP = 1; HP — либо 1 − LP_X (пара hp_X), либо LP_X (lp_X)
+            if hf.startswith("hp_"):
+                return lf_gain + hf_gain, -hf_gain, "lp_" + hf[3:]
+            return lf_gain, hf_gain, hf
+        if hf == "allpass":
+            return hf_gain, lf_gain, lf
+        return hf_gain, lf_gain - hf_gain, lf
+
+    def _get_lp_matrix(self, size: tuple) -> list:
+        # Матрица ФНЧ семьи H(u,v) с кэшем по размеру спектра
+        lp_matrix = self._lp_cache.get(size)
+        if lp_matrix is None:
+            lp_matrix = filtration.get_filter(
+                self._lp_name, *size, **self._filter_params)
+            self._lp_cache[size] = lp_matrix
+        return lp_matrix
 
     def _get_response(self, size: tuple, verbose: bool) -> tuple:
-        # S * (lf_gain*ФНЧ + hf_gain*ФВЧ)
+        # Явная свёрнутая АЧХ S * (lf_gain*ФНЧ + hf_gain*ФВЧ).
+        # для тестов
         if self._response_size != size or self._response is None:
             lf_matrix = filtration.get_filter(
                 self._lf_filter, *size, **self._filter_params)
@@ -399,8 +458,10 @@ class homomorphic_filter:
         (обработка в mpfr без промежуточных округлений)
 
         Параметры:
-            image: входная матрица формы (n, m), значения > 0
-                   (numpy.ndarray; список списков приводится к ndarray;
+            image: входная матрица формы (n, m), значения >= 0
+                   (неположительные пикселы поднимаются до MIN_VALUE
+                   перед log2 и обнуляются на выходе;
+                   numpy.ndarray; список списков приводится к ndarray;
                    матрица mpfr-значений проходит весь процесс в MPFR)
             pad: "zero" — дополнить кадр нулями до степени двойки,
                  "reflect" — дополнить зеркально;
@@ -412,8 +473,8 @@ class homomorphic_filter:
         Возвращает:
             numpy.ndarray: результат в формате входной матрицы (int64
             при as_float=False; float64 при as_float=True);
-            пикселы, поднятые до MIN_VALUE перед log2, возвращаются
-            к исходному значению
+            пикселы, поднятые до MIN_VALUE перед log2, обнуляются
+            на выходе (подход A)
 
         Исключения:
             ValueError: если форма входной матрицы не (n, m)
@@ -430,6 +491,62 @@ class homomorphic_filter:
     ) -> np.ndarray:
         return self._apply(image, pad, window, verbose=True)
 
+    def split(
+        self,
+        image,
+        pad: str = None,
+        window: str = None,
+    ) -> tuple:
+        """
+        Разделить одноканальный кадр на карты освещённости E (ФНЧ)
+        и коэффициента отражения R (ФВЧ) за один проход.
+        без окна:   log2 R = log2 I − log2 E
+        с окном:    log2 R = (окно − A) / max(w, floor),
+                    где A = crop(ОБПФ(S·LP)) — деление на окно
+                    ограничено снизу и нелинейно, вычитание
+                    выполняется до него
+
+        Параметры:
+            image: входная матрица формы (n, m), значения >= 0
+                   (неположительные пикселы поднимаются до MIN_VALUE
+                   перед log2 и обнуляются на выходе;
+                   numpy.ndarray; список списков mpfr-значений
+                   проходит весь процесс в MPFR)
+            pad: "zero" — дополнить кадр нулями до степени двойки,
+                 "reflect" — дополнить зеркально;
+            window: имя окна из filtration, после ОБПФ окно компенсируется
+
+        Возвращает:
+            (e_map, r_map): float64-матрицы (n, m) при numpy-входе,
+            списки списков mpfr при mpfr-входе; пикселы, поднятые
+            до MIN_VALUE перед log2, компенсированы как в apply
+
+        Исключения:
+            ValueError: если форма входной матрицы не (n, m)
+        """
+        report = _make_reporter(False)
+        e_c0, e_c1, _ = self._affine(mpfr(1), mpfr(0))
+        r_c0, r_c1, _ = self._affine(mpfr(0), mpfr(1))
+        # 1-4. Логарифмирование → окно → дополнение → прямое БПФ →
+        #      умножение на ФНЧ → обратное БПФ (общий тракт)
+        (_, windowed, a, lifted, window_matrix, mpfr_in,
+         n, m) = self._log_domain(
+            image, pad, window, report, e_c1 != 0 or r_c1 != 0)
+
+        # 3. Карты в области log2: E = 0·окно + 1·A, R = 1·окно − 1·A
+        #    (ФНЧ и ФВЧ: HP = 1 − LP)
+        e_log = self._combine((e_c0, e_c1), windowed, a)
+        r_log = self._combine((r_c0, r_c1), windowed, a)
+        # Компенсация окна после ОБПФ (вычитание — до деления)
+        if window_matrix is not None:
+            e_log = _div_rows(e_log, window_matrix)
+            r_log = _div_rows(r_log, window_matrix)
+
+        # 5-7. Антилогарифмирование, округление, компенсация MIN_VALUE
+        e_map = self._finish(e_log, lifted, mpfr_in, n, m, True, report)
+        r_map = self._finish(r_log, lifted, mpfr_in, n, m, True, report)
+        return e_map, r_map
+
     # Функция гомоморфной фильтрации (общая реализация для apply/apply_info)
     def _apply(
         self,
@@ -439,6 +556,38 @@ class homomorphic_filter:
         verbose: bool,
         as_float: bool = False,
     ):
+        report = _make_reporter(verbose)
+        # 1-4. Логарифмирование → окно → дополнение → прямое БПФ →
+        #      умножение на ФНЧ → обратное БПФ (общий тракт)
+        (_, windowed, a, lifted, window_matrix, mpfr_in, n, m) = (
+            self._log_domain(image, pad, window, report, self._resp_c1 != 0))
+
+        # 3. Аффинная АЧХ: lf·LP + hf·HP = c0 + c1·LP в log-области
+        restored = self._combine((self._resp_c0, self._resp_c1), windowed, a)
+        report("combine LF/HF", restored)
+        # Компенсация окна после ОБПФ
+        if window_matrix is not None:
+            restored = _div_rows(restored, window_matrix)
+            report(f"division by window '{window}'", restored)
+
+        # 5-7. Антилогарифмирование, округление, компенсация MIN_VALUE
+        return self._finish(restored, lifted, mpfr_in, n, m, as_float, report)
+
+    def _log_domain(self, image, pad, window, report, need_lp):
+        """
+        Общие стадии гомоморфного тракта до объединения: log2 → окно →
+        дополнение до степени двойки → прямое БПФ → ОБПФ(S·LP).
+
+        Возвращает (log_data, windowed, a, lifted, window_matrix,
+        mpfr_in, n, m), где
+            log_data      — log2(I) без окна, (n, m);
+            windowed      — log2(I) с окном, (n, m) (без окна это
+                            тот же объект, что log_data);
+            a             — crop(ОБПФ(S·LP)), (n, m), либо None,
+                            если need_lp = False (АЧХ постоянна);
+            lifted        — пикселы, поднятые до MIN_VALUE перед log2;
+            window_matrix — матрица окна либо None.
+        """
         _setup_precision()
         mpfr_in = _is_mpfr_matrix(image)
         if not mpfr_in:
@@ -452,17 +601,10 @@ class homomorphic_filter:
         else:
             n, m = len(image), len(image[0])
 
-        step = 0
-
-        def report(label: str, data) -> None:
-            #Пронумеровать и вывести датасет (для apply_info)
-            nonlocal step
-            if verbose:
-                step += 1
-                _print_dataset(f"{step}. {label}", data)
+        if pad is not None:
+            _validate_pad(pad)
 
         report("input I", image)
-
         # 1. Логарифмирование
         lifted = self._lifted_pixels(image, mpfr_in, n, m)
         log_data = self._logarithm(image)
@@ -473,69 +615,81 @@ class homomorphic_filter:
             filtration.get_window(window, n, m) if window is not None else None
         )
         if window_matrix is not None:
-            log_data = _mul_rows(log_data, window_matrix)
-            report(f"multiplication by window '{window}'", log_data)
-        if pad is not None:
-            log_data = _pad_to_power_of_two(log_data, pad)
-            report(f"addition to the power of two ('{pad}')", log_data)
+            windowed = _mul_rows(log_data, window_matrix)
+            report(f"multiplication by window '{window}'", windowed)
+        else:
+            windowed = log_data
 
-        # 2. Прямое БПФ
-        spectrum = _fft_2d(log_data, inverse=False)
-        report("FFT", spectrum)
+        a = None
+        if need_lp:
+            if pad is not None:
+                padded = _pad_to_power_of_two(windowed, pad)
+                report(f"addition to the power of two ('{pad}')", padded)
+            else:
+                padded = windowed
+            # 2. Прямое БПФ
+            spectrum = _fft_2d(padded, inverse=False)
+            report("FFT", spectrum)
+            # 3. Обработка спектра
+            lp = self._get_lp_matrix((len(padded), len(padded[0])))
+            report(f"AFC LPF '{self._lp_name}'", lp)
+            spectrum = _mul_rows(spectrum, lp)
+            report("S·LPF", spectrum)
+            # 4. Обратное БПФ через ФНЧ
+            a = _fft_2d(spectrum, inverse=True)
+            report("inverse FFT (LPF)", a)
+            # Анти-дополнение до степени двойки
+            a = _crop(a, n, m)
+            report("opposite padding", a)
+        else:
+            report("constant response: FFT skipped", windowed)
 
-        # 3. Обработка спектра
-        size = (len(log_data), len(log_data[0]))
-        parts, response = self._get_response(size, verbose)
-        if verbose:
-            lf_matrix, hf_matrix = parts
-            report(f"AFC LPF '{self._lf_filter}' "
-                   f"(lf_gain={float(self._lf_gain):g})", lf_matrix)
-            report(f"AFC HPF '{self._hf_filter}' "
-                   f"(hf_gain={float(self._hf_gain):g})", hf_matrix)
+        return (log_data, windowed, a, lifted, window_matrix, mpfr_in, n, m)
 
-        spectrum = [
-            # Спектр * суммарная АЧХ
-            [s * h for s, h in zip(row, response_row)]
-            for row, response_row in zip(spectrum, response)
-        ]
-        report("Spectr after processing", spectrum)
+    @staticmethod
+    def _combine(coeffs, windowed, a):
+        # Результат в log-области: c0·окно + c1·A
+        c0, c1 = coeffs
+        if a is None:
+            return [[c0 * v for v in row] for row in windowed]
+        return [[c0 * w + c1 * av for w, av in zip(w_row, a_row)]
+                for w_row, a_row in zip(windowed, a)]
 
-        # 4. Обратное БПФ
-        restored = _fft_2d(spectrum, inverse=True)
-        report("inverse FFT", restored)
-
-        # Антидополнение до степени двойки и компенсация окна
-        restored = _crop(restored, n, m)
-        report("opposite padding", restored)
-        if window_matrix is not None:
-            restored = _div_rows(restored, window_matrix)
-            report(f"division by window '{window}'", restored)
-
-        # 5-6. Антилогарифмирование и округление для вывода
+    def _compensate(self, result, lifted, mpfr_in, as_float):
+        # 7. Компенсация MIN_VALUE: поднятые пикселы (v <= 0) обнуляются
+        #    на выходе
         if mpfr_in:
-            result = _exp2_rows(restored, n, m)
-            report("exp2 (mpfr)", result)
-            # 7. Компенсация: неположительные пикселы возвращаются к 0
+            # mpfr поднимает v <= 0 до MIN_VALUE → на выходе точный 0
             for i, j in lifted:
                 result[i][j] = mpfr(0)
+            return result
+        # numpy: поднятые пикселы → 0
+        if lifted.any():
+            result[lifted] = 0.0 if as_float else 0
+        return result
+
+    def _finish(self, restored, lifted, mpfr_in, n, m, as_float, report):
+        # 5-7. Антилогарифмирование, округление и компенсация MIN_VALUE
+        if mpfr_in:
+            # 5. Антилогарифмирование exp2 (mpfr)
+            result = _exp2_rows(restored, n, m)
+            report("exp2 (mpfr)", result)
+            # 7. Компенсация MIN_VALUE
+            result = self._compensate(result, lifted, mpfr_in, as_float)
             if as_float:
                 return result
+            # 6. Округление к ближайшему целому с допуском _EPS
             round_away = gmpy2.round_away
             return np.array([[int(round_away(v + _EPS)) for v in row]
                              for row in result], dtype=np.int64)
 
+        # 5-6. Антилогарифмирование и округление (float64 → int64)
         result = self._antilogarithm(restored, n, m, as_float=as_float)
         report("exp2 and rounding", result)
-
-        # 7. Компенсация подъёма до MIN_VALUE:
-        # пикселы, поднятые перед log2, возвращаются к исходному уровню
+        # 7. Компенсация MIN_VALUE
+        result = self._compensate(result, lifted, mpfr_in, as_float)
         if lifted.any():
-            shifted = np.maximum(result[lifted] - MIN_VALUE, 0.0)
-            if not as_float:
-                shifted = shifted.astype(np.int64)
-            result[lifted] = shifted
             report("MIN_VALUE compensation", result)
-
         return result
 
     def _logarithm(self, image) -> list:
@@ -555,12 +709,9 @@ class homomorphic_filter:
                 out.append(line)
             return out
         arr = np.asarray(image, dtype=np.float64)
-        count = int((arr <= 0).sum())
-        if count:
-            print(
-                f"log2: поднято до MIN_VALUE={MIN_VALUE:g} неположительных "
-                f"пикселов: {count} (минимум входа = {arr.min():g})"
-            )
+        # неположительные пикселы поднимаются до MIN_VALUE (1.0):
+        # log2(1) = 0; на выходе они обнуляются в _compensate
+        if (arr <= 0).any():
             arr = np.maximum(arr, MIN_VALUE)
 
         cache: dict = {}

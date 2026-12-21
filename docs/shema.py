@@ -33,7 +33,7 @@ LANGS = {
         "title_round": "Округление",
         "title_out": "Выходная\nматрица",
         "note": "Неположительные пикселы поднимаются до MIN_VALUE = 1 "
-                "перед log₂\nи возвращаются после округления",
+                "перед log₂\nи обнуляются после округления",
     },
     "en": {
         "title_in": "Input\nmatrix",
@@ -49,7 +49,7 @@ LANGS = {
         "title_round": "Round",
         "title_out": "Output\nmatrix",
         "note": "Non-positive pixels are lifted to MIN_VALUE = 1 "
-                "before log₂\nand restored after rounding",
+                "before log₂\nand zeroed after rounding",
     },
 }
 

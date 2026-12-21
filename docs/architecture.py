@@ -27,12 +27,13 @@ LANGS = {
         "title": "IHF — архитектура программного комплекса "
                  "гомоморфной фильтрации",
         "tests": ("tests/test_all.py",
-                  "156 теста инвариантов;\nsynthetic_images.py —\n"
+                  "191 тестов инвариантов;\nsynthetic_images.py —\n"
                   "сцены для тестов"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
                                         "make_colder, make_warmer,\n"
-                                        "white_balance, gray_world, gains"),
+                                        "white_balance, gray_world, gains,\n"
+                                        "make_E — замена освещённости E"),
         "bw_example": ("examples/bw_image.py", "ЧБ: pic1.png →\n"
                                                "pic1_processed.png"),
         "color_example": ("examples/color_image*.py",
@@ -53,11 +54,13 @@ LANGS = {
         "filter_core": ("filter.py — ядро гомоморфной фильтрации "
                         "(mpfr/mpc, 256 бит)",
                         "homomorphic_filter: apply(image, pad, window), "
-                        "apply_info(...)\n"
+                        "apply_info(...),\n"
+                        "split(...) — карты E/R за один БПФ (ФВЧ = 1 − ФНЧ, "
+                        "R вычитанием в log2)\n"
                         "стадии — как в photo_shema.py: вход → log2 → "
                         "окно + дополнение → прямое БПФ\n"
-                        "(Кули-Тьюки) → ФНЧ × lf_gain и ФВЧ × hf_gain → "
-                        "объединение (НЧ + ВЧ)\n"
+                        "(Кули-Тьюки) → аффинная АЧХ c0 + c1·ФНЧ "
+                        "(ФВЧ = 1 − ФНЧ)\n"
                         "→ обратное БПФ → анти-дополнение → exp2 → "
                         "округление → выход int64\n"
                         "pad = zero | reflect, окна hann | tukey "
@@ -65,7 +68,7 @@ LANGS = {
                         "as_float=True — выход без округления, mpfr-вход "
                         "не покидает MPFR до exp2;\n"
                         "MIN_VALUE = 1 поднимает неположительную яркость, "
-                        "компенсируется на выходе"),
+                        "обнуляется на выходе"),
         "filtration": ("filtration.py — функции частотной области (mpfr)",
                        "get_filter: lp/hp Баттерворт · Чебышёв-1 · "
                        "Гаусс · allpass "
@@ -88,12 +91,13 @@ LANGS = {
         "title": "IHF — software architecture for "
                  "homomorphic image filtering",
         "tests": ("tests/test_all.py",
-                  "156 invariant tests;\nsynthetic_images.py —\n"
+                  "191 invariant tests;\nsynthetic_images.py —\n"
                   "scene generators"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
                                         "make_colder, make_warmer,\n"
-                                        "white_balance, gray_world, gains"),
+                                        "white_balance, gray_world, gains,\n"
+                                        "make_E — illumination swap"),
         "bw_example": ("examples/bw_image.py", "BW: pic1.png →\n"
                                                "pic1_processed.png"),
         "color_example": ("examples/color_image*.py",
@@ -114,11 +118,13 @@ LANGS = {
         "filter_core": ("filter.py — homomorphic filtering core "
                         "(mpfr/mpc, 256 bit)",
                         "homomorphic_filter: apply(image, pad, window), "
-                        "apply_info(...)\n"
+                        "apply_info(...),\n"
+                        "split(...) — E/R maps in one FFT (HPF = 1 − LPF, "
+                        "R by subtraction in log2)\n"
                         "stages — as in photo_shema.py: input → log2 → "
                         "window + padding → direct DFT\n"
-                        "(Cooley-Tukey) → LPF × lf_gain and HPF × hf_gain "
-                        "→ combine (LF + HF)\n"
+                        "(Cooley-Tukey) → affine AFC c0 + c1·LPF "
+                        "(HPF = 1 − LPF)\n"
                         "→ inverse DFT → anti-padding → exp2 → round "
                         "→ output int64\n"
                         "pad = zero | reflect, windows hann | tukey "
@@ -126,7 +132,7 @@ LANGS = {
                         "as_float=True — output without rounding, mpfr input "
                         "stays in MPFR up to exp2;\n"
                         "MIN_VALUE = 1 lifts non-positive brightness, "
-                        "compensated at output"),
+                        "zeroed at output"),
         "filtration": ("filtration.py — frequency-domain functions (mpfr)",
                        "get_filter: lp/hp Butterworth · Chebyshev-1 · "
                        "Gaussian · allpass "

@@ -113,9 +113,9 @@ def _raises(exc, fn, *a, **kw):
 
 
 def _scene(e_type, r_type):
-    # Кадр сцены, готовый для фильтра (без нулей)
+    # Кадр сцены, готовый для фильтра (без нулей: I = E·R > 0)
     _, _, src = image_mod.create_image(e_type, r_type, N, M)
-    return np.maximum(np.asarray(src, dtype=np.float64), MIN_VALUE)
+    return np.asarray(src, dtype=np.float64)
 
 
 # Базис
@@ -217,6 +217,32 @@ def test_unity_gain_is_transparent():
     bad = int((got != src.astype(np.int64)).sum())
     assert bad == 0, \
         f"единичное усиление исказило {bad} из {got.size} пикселов"
+
+
+def test_fractional_below_min_value_preserved_at_unity():
+    """Дробный пиксел в (0, MIN_VALUE) не поднимается до MIN_VALUE:
+    подъём только неположительных (<= 0), как в mpfr-ветке. При
+    единичном усилении такой пиксел возвращается без изменений
+    (раньше маска подъёма не совпадала с подъёмом и пиксел схлопывался)."""
+    src = np.array([[0.5, 100.0], [200.0, 250.0]])
+    got = _filter(1.0, 1.0).apply(src, as_float=True)
+    assert abs(got[0, 0] - 0.5) < 1e-9, \
+        "дробный пиксел в (0, MIN_VALUE) не должен схлопываться в 0"
+    bad = int((np.abs(got - src) > 1e-9).sum())
+    assert bad == 0, f"единичное усиление исказило {bad} пикселов"
+
+
+def test_lift_mask_matches_actual_lift():
+    """Инвариант раунда 11 (маска ↔ подъём): _lifted_pixels помечает
+    ровно неположительные пикселы (<= 0), которые _logarithm поднимает
+    до MIN_VALUE; дробные в (0, MIN_VALUE) не помечаются. Согласованность
+    маски и фактического подъёма защищает компенсацию от рассинхрона."""
+    src = np.array([[0.5, 0.0], [200.0, -1.0]])
+    lifted = _filter(1.0, 1.0)._lifted_pixels(src, mpfr_in=False, n=2, m=2)
+    assert lifted[0, 1], "нулевой пиксел должен быть помечен"
+    assert lifted[1, 1], "отрицательный пиксел должен быть помечен"
+    assert not lifted[0, 0], "дробный 0.5 в (0, MIN_VALUE) не помечается"
+    assert not lifted[1, 0], "положительный пиксел не помечается"
 
 
 def test_unity_gain_with_pad_is_transparent():
@@ -429,6 +455,23 @@ def test_photo_filter_accepts_path_and_matrix_alike():
         "путь и матрица дают разный результат"
 
 
+def test_photo_filter_zero_pixels_stay_zero():
+    """I/O не поднимает нули до фильтра: apply поднимает v <= 0 до
+    MIN_VALUE сам и возвращает такие пикселы в ноль на выходе (подход A);
+    фото-путь совпадает с прямым вызовом фильтра на том же кадре."""
+    src = np.full((N, M), 200.0)
+    src[0, 0] = 0
+    f = photo_mod.photo_filter(lf_gain=0.8, hf_gain=1.5, d0=4.0)
+    out = f.apply(src)
+    assert out[0, 0] == 0, \
+        "нулевой пиксел не вернулся в 0 (ложное усиление)"
+    direct = homomorphic_filter(filtration.DEFAULT_LF_FILTER,
+                                filtration.DEFAULT_HF_FILTER,
+                                0.8, 1.5, 4.0).apply(src, pad="reflect")
+    assert np.array_equal(out, direct), \
+        "фото-путь разошёлся с прямым вызовом фильтра"
+
+
 def test_to_uint8_is_in_range_for_every_mode():
     src = np.random.default_rng(12).integers(0, 256, (N, M)).astype(np.float64)
     out = photo_mod.photo_filter(lf_gain=0.8, hf_gain=2.0, d0=4.0).apply(src)
@@ -458,8 +501,10 @@ def test_photo_filter_file_cycle():
 
         got = photo_mod.read_gray(a)
         assert got.shape == (N, M), f"прочитана форма {got.shape}"
-        assert got.min() >= MIN_VALUE, \
-            "нулевые пикселы не подняты до MIN_VALUE"
+        # read_gray возвращает пикселы как есть, включая нули: поднимает
+        # и обнуляет их на выходе сам фильтр
+        assert np.array_equal(got, src.astype(np.float64)), \
+            "чтение изменило значения (нули должны сохраняться)"
 
         out = photo_mod.photo_filter(lf_gain=0.8, hf_gain=1.5, d0=4.0).apply(a)
         photo_mod.write_gray(b, photo_mod.photo_filter.to_uint8(out))
@@ -516,16 +561,15 @@ def test_write_gray_bits_roundtrip_is_exact():
                 f"{bits} бит: в IHDR bit depth {depth}"
             assert mode == ("L" if bits == 8 else "I;16"), \
                 f"{bits} бит: Pillow прочитал режим {mode}"
-            # read_gray поднимает нули до MIN_VALUE — как и перед log2
+            # read_gray возвращает значения как есть, включая нули
             back = photo_mod.read_gray(path, bits=bits)
-            expected = np.maximum(values.astype(np.float64), MIN_VALUE)
+            expected = values.astype(np.float64)
             assert np.array_equal(back, expected), \
                 f"{bits} бит: round-trip не вернул значения"
             if bits > 8:
                 # без bits 16-битный PNG читается как 8-битный: старшие биты
                 shrunk = photo_mod.read_gray(path)
-                expected = np.maximum(
-                    (values >> (bits - 8)).astype(np.float64), MIN_VALUE)
+                expected = (values >> (bits - 8)).astype(np.float64)
                 assert np.array_equal(shrunk, expected), \
                     f"{bits} бит: чтение по умолчанию — не старшие 8 бит"
 
@@ -537,8 +581,7 @@ def test_write_gray_bits_roundtrip_is_exact():
         path = os.path.join(d, "chain12.png")
         photo_mod.write_gray(path, v12, bits=12)
         back = photo_mod.read_gray(path, bits=12)
-    assert np.array_equal(
-        back, np.maximum(v12.astype(np.float64), MIN_VALUE)), \
+    assert np.array_equal(back, v12.astype(np.float64)), \
         "цепочка to_uint12 -> write_gray -> read_gray не замкнута"
 
 
@@ -672,15 +715,12 @@ def test_write_rgb_high_bits_roundtrip_is_exact():
                     f"{bits} бит: Pillow прочитал режим {mode}"
                 back = photo_mod.read_rgb(path, bits=bits)
                 expected = values.astype(np.float64)
-                expected[..., :3] = np.maximum(expected[..., :3], MIN_VALUE)
                 assert np.array_equal(back, expected), \
                     f"{bits} бит, {channels} каналов: round-trip не сошёлся"
                 if bits == 16:
                     # без bits Pillow отдаёт старшие 8 бит — как read_gray
                     shrunk = photo_mod.read_rgb(path)
                     expected8 = (values >> 8).astype(np.float64)
-                    expected8[..., :3] = np.maximum(expected8[..., :3],
-                                                    MIN_VALUE)
                     assert np.array_equal(shrunk, expected8), \
                         "16 бит: чтение по умолчанию — не старшие 8 бит"
 
@@ -699,7 +739,7 @@ def test_read_rgb_16bit_png_supports_all_filters():
             path = os.path.join(d, f"f{filt}.png")
             _png16_color_file(path, arr, filt)
             back = photo_mod.read_rgb(path, bits=16)
-            expected = np.maximum(arr.astype(np.float64), MIN_VALUE)
+            expected = arr.astype(np.float64)
             assert np.array_equal(back, expected), \
                 f"фильтр {filt}: 16-битный PNG прочитан неверно"
 
@@ -729,8 +769,7 @@ def test_color_16bit_pipeline_roundtrip():
         path = os.path.join(d, "rgb16.png")
         photo_mod.write_rgb(path, u16_rgb, bits=16)
         back_rgb = photo_mod.read_rgb(path, bits=16)
-    assert np.array_equal(
-        back_rgb, np.maximum(u16_rgb.astype(np.float64), MIN_VALUE)), \
+    assert np.array_equal(back_rgb, u16_rgb.astype(np.float64)), \
         "RGB-режим на 16 битах не замкнулся"
 
 
@@ -1013,9 +1052,8 @@ def test_read_write_rgb_rgba_roundtrip():
         assert np.array_equal(frame[..., 3], alpha8), \
             "альфа изменилась при чтении"
         assert np.array_equal(
-            frame[..., :3],
-            np.maximum(rgb8.astype(np.float64), MIN_VALUE)), \
-            "RGB-каналы изменились при чтении сверх подъёма MIN_VALUE"
+            frame[..., :3], rgb8.astype(np.float64)), \
+            "RGB-каналы изменились при чтении"
 
         out = f.apply(frame)
         assert out.shape == (N, M, 4) and out.dtype == np.int64
@@ -1516,6 +1554,169 @@ def test_wb_error_on_empty_mask():
         "пустая маска не вызвала ValueError"
 
 
+# Замена освещённости (make_E)
+def test_make_e_neutral_is_colorless():
+    """
+    Нейтральный режим: результат бесцветен (R=G=B) и уровень эталона
+    выходит на white_level.
+    """
+    img, mask = _wb_frame()
+    out = processing.make_E(img, mode="neutral", mask=mask,
+                            white_level=200.0, d0=8.0)
+    assert out.shape == img.shape, "форма результата изменилась"
+    assert out.dtype == np.int64, f"тип результата {out.dtype}"
+    spread = np.abs(out[..., 0] - out[..., 1]).max()
+    spread += np.abs(out[..., 1] - out[..., 2]).max()
+    assert spread == 0, "нейтральный режим оставил хроматику"
+    level = out[..., 0][mask].mean()
+    assert abs(level - 200.0) < 3.0, \
+        f"уровень эталона {level:.1f} далёк от white_level=200"
+
+
+def test_make_e_pixel_flattens_illumination():
+    """
+    Режим точки: освещённость становится постоянной (E_target·R ≈ const),
+    форма и тип сохраняются.
+    """
+    img, _ = _wb_frame()
+    out = processing.make_E(img, mode="pixel", x=24, y=24, d0=8.0)
+    assert out.shape == img.shape, "форма результата изменилась"
+    assert out.dtype == np.int64, f"тип результата {out.dtype}"
+    # Разброс яркости по кадру падает: свет стал ровным
+    before = np.asarray(img, np.float64).mean(axis=2).std()
+    after = out.astype(np.float64).mean(axis=2).std()
+    assert after < before, "освещённость точки не выровняла кадр"
+
+
+def test_make_e_preserves_alpha():
+    """make_E не меняет альфа-канал."""
+    rgba = np.ones((32, 32, 4), dtype=np.int64)
+    rgba[..., :3] = 200
+    rgba[..., 3] = 128
+    out = processing.make_E(rgba, mode="neutral", d0=8.0)
+    assert np.array_equal(out[..., 3], rgba[..., 3]), \
+        "make_E изменил альфа-канал"
+
+
+def test_make_e_rejects_bad_arguments():
+    """Неизвестный mode, точка вне кадра, белый уровень и серый кадр."""
+    img, _ = _wb_frame()
+    assert _raises(ValueError, processing.make_E, img, mode="magic"), \
+        "неизвестный mode принят"
+    assert _raises(ValueError, processing.make_E, img, mode="pixel",
+                   x=999, y=0), "точка вне кадра принята"
+    assert _raises(ValueError, processing.make_E, img,
+                   white_level=300.0), "white_level > 255 принят"
+    assert _raises(ValueError, processing.make_E, img[..., 0]), \
+        "серый кадр принят цветной функцией"
+
+
+# Разделение E/R одним БПФ (homomorphic_filter.split)
+
+def _split_frame() -> np.ndarray:
+    """Синтетика 32x32: градиент, тёмное пятно (нули) и светлый эталон."""
+    n = m = 32
+    yy, xx = np.mgrid[0:n, 0:m]
+    frame = 40.0 + 120.0 * (xx + yy) / (2 * (m - 1))
+    frame[4:8, 4:8] = 0.0         # нули: путь компенсации MIN_VALUE
+    frame[20:24, 20:24] = 250.0   # светлый эталон
+    return frame
+
+
+def _split_reference(channel, d0, pad, window):
+    # Старый метод: два полных прохода apply (E: lf=1/hf=0, R: lf=0/hf=1)
+    e_old = homomorphic_filter(
+        "lp_gaussian", "hp_gaussian", lf_gain=1.0, hf_gain=0.0,
+        d0=d0).apply(channel, pad=pad, window=window, as_float=True)
+    r_old = homomorphic_filter(
+        "lp_gaussian", "hp_gaussian", lf_gain=0.0, hf_gain=1.0,
+        d0=d0).apply(channel, pad=pad, window=window, as_float=True)
+    return e_old, r_old
+
+
+def test_split_matches_two_applies():
+    """
+    split (одно прямое БПФ на кадр) совпадает с двумя проходами apply:
+    E берётся через ФНЧ, R — вычитанием log2 R = log2 I − log2 E.
+    """
+    ch = _split_frame()
+    f = homomorphic_filter("lp_gaussian", "hp_gaussian", d0=8.0)
+    e_new, r_new = f.split(ch, pad="reflect")
+    e_old, r_old = _split_reference(ch, 8.0, "reflect", None)
+    assert e_new.shape == ch.shape and r_new.shape == ch.shape, \
+        "форма карт split изменилась"
+    assert e_new.dtype == np.float64 and r_new.dtype == np.float64, \
+        "split должен возвращать float64 при numpy-входе"
+    de = np.abs(e_new - e_old).max()
+    dr = np.abs(r_new - r_old).max()
+    assert de < 1e-9, f"E-карта: max diff {de}"
+    assert dr < 1e-9, f"R-карта: max diff {dr}"
+
+
+def test_split_ignores_instance_gains():
+    """Усиления экземпляра не участвуют в split: E и R одинаковы."""
+    ch = _split_frame()
+    f1 = homomorphic_filter("lp_gaussian", "hp_gaussian", d0=8.0)
+    f2 = homomorphic_filter("lp_gaussian", "hp_gaussian", lf_gain=0.5,
+                            hf_gain=2.0, d0=8.0)
+    e1, r1 = f1.split(ch, pad="reflect")
+    e2, r2 = f2.split(ch, pad="reflect")
+    assert np.array_equal(e1, e2) and np.array_equal(r1, r2), \
+        "усиления экземпляра изменили split"
+
+
+def test_split_with_window_matches_two_applies():
+    """
+    Регрессия окна: деление на окно ограничено снизу (_WINDOW_FLOOR)
+    и нелинейно, поэтому R в split считается вычитанием ДО деления
+    на окно (иначе расхождение на краях кадра — до сотен LSB).
+    """
+    ch = _split_frame()
+    for window in ("tukey", "hann"):
+        f = homomorphic_filter("lp_gaussian", "hp_gaussian", d0=8.0)
+        e_new, r_new = f.split(ch, pad="reflect", window=window)
+        e_old, r_old = _split_reference(ch, 8.0, "reflect", window)
+        de = np.abs(e_new - e_old).max()
+        dr = np.abs(r_new - r_old).max()
+        assert de < 1e-9, f"{window}: E-карта max diff {de}"
+        assert dr < 1e-9, f"{window}: R-карта max diff {dr}"
+
+
+def test_split_preserves_product():
+    """
+    Модель I = E·R: произведение карт восстанавливает кадр (без окна).
+    На нулевых пикселях компенсация обнуляет R, поэтому произведение
+    там равно 0 = входу.
+    """
+    ch = _split_frame()
+    f = homomorphic_filter("lp_gaussian", "hp_gaussian", d0=8.0)
+    e_map, r_map = f.split(ch, pad="reflect")
+    err = np.abs(e_map * r_map - ch)
+    assert err.max() < 1e-6, f"E·R не восстановил вход: max {err.max()}"
+
+
+def test_split_mpfr_input():
+    """mpfr-вход: split возвращает mpfr-карты, совпадая с apply на mpfr."""
+    ch = _split_frame()
+    mat = [[mpfr(v) for v in row] for row in ch.tolist()]
+    f = homomorphic_filter("lp_gaussian", "hp_gaussian", d0=8.0)
+    e_new, r_new = f.split(mat, pad="reflect")
+    e_old, r_old = _split_reference(mat, 8.0, "reflect", None)
+    e_old, r_old = _real(e_old), _real(r_old)
+    e_new, r_new = _real(e_new), _real(r_new)
+    assert np.abs(e_new - e_old).max() < 1e-9, "E-карта mpfr разошлась"
+    assert np.abs(r_new - r_old).max() < 1e-9, "R-карта mpfr разошлась"
+
+
+def test_split_rejects_bad_shape():
+    """split принимает только матрицу (n, m)."""
+    f = homomorphic_filter("lp_gaussian", "hp_gaussian", d0=4.0)
+    assert _raises(ValueError, f.split, np.ones(16)), \
+        "вектор принят split"
+    assert _raises(ValueError, f.split, np.ones((16, 16, 3))), \
+        "цветной кадр принят split"
+
+
 # Шумоподавление и яркость цвета
 
 STEP = 32  # сторона кадра со ступенькой яркости
@@ -1943,6 +2144,40 @@ def test_combined_response_equals_explicit_sum():
     _, other = f._get_response((8, 8), verbose=False)
     assert other is not response, "при смене размера вернулась старая матрица"
     assert len(other) == 8 and len(other[0]) == 8, "размер пересчитан неверно"
+
+
+def test_affine_response_equals_explicit_sum():
+    """
+    Аффинная свёртка c0 + c1*LP (одна матрица ФНЧ) совпадает с явной
+    суммой lf_gain*ФНЧ + hf_gain*ФВЧ для согласованных пар,
+    allpass-комбинаций и произвольных усилений — основа пути apply
+    без построения матрицы ФВЧ.
+    """
+    pairs = [
+        ("lp_gaussian", "hp_gaussian"),
+        ("lp_butterworth", "hp_butterworth"),
+        ("lp_chebyshev1", "hp_chebyshev1"),
+        ("allpass", "hp_gaussian"),
+        ("lp_gaussian", "allpass"),
+        ("allpass", "allpass"),
+    ]
+    for lf_name, hf_name in pairs:
+        for lf_gain, hf_gain in ((1.0, 1.0), (0.3, 2.0), (1.5, 0.7)):
+            f = homomorphic_filter(lf_name, hf_name, lf_gain, hf_gain,
+                                   d0=4.0, order=2)
+            _, explicit = f._get_response((N, M), verbose=False)
+            lp = None
+            if f._lp_name is not None:
+                lp = filtration.get_filter(f._lp_name, N, M,
+                                           **f._filter_params)
+            for i in range(N):
+                for j in range(M):
+                    affine = f._resp_c0
+                    if lp is not None:
+                        affine = affine + f._resp_c1 * lp[i][j]
+                    assert abs(affine - explicit[i][j]) < mpfr("1e-60"), \
+                        f"{lf_name}+{hf_name} ({lf_gain},{hf_gain}): " \
+                        f"{float(affine)} != {float(explicit[i][j])}"
 
 
 def test_log2_of_equal_values_is_shared_object():

@@ -7,7 +7,9 @@
         такие значения кладутся старшими битами 16-битного контейнера.
         При чтении применяется EXIF orientation (CIPA DC-008, тег 274):
         фотоаппараты хранят кадр повёрнутым, а ориентацию пишут в метаданные.
-    2. поднимает яркость пикселов до MIN_VALUE, так как log2(0) не определён;
+    2. возвращает пикселы как есть, включая нули: обработку
+       неположительных яростей (подъём до MIN_VALUE перед log2 и
+       обнуление на выходе) выполняет сам гомоморфный фильтр;
     3. exp2 после усиления ВЧ даёт значения далеко за 255, а в файл нужен
        фиксированный диапазон — to_uint8, to_uint10, to_uint12, to_uint16
        переводят значения в 0..2^bits-1 способом _output_types (по умолчанию
@@ -51,7 +53,7 @@ from PIL import Image, ImageOps
 from . import filtration
 from .color_filter import (CHANNELS, rgb_to_ycbcr, ycbcr_to_rgb)
 # CHANNELS = 3
-from .filter import homomorphic_filter, MIN_VALUE # MIN_VALUE = 1.0
+from .filter import homomorphic_filter
 
 
 # Границы растяжки диапазона
@@ -97,7 +99,7 @@ def read_gray(path, bits: int = BITS_DEFAULT) -> np.ndarray:
             values = values.astype(np.float64)
         else:
             values = np.asarray(picture.convert("L"), dtype=np.float64)
-    return np.maximum(values, MIN_VALUE)
+    return values
 
 
 SHIFT_TO_TOP = (".PNG",)
@@ -371,7 +373,6 @@ def read_rgb(path, bits: int = BITS_DEFAULT) -> np.ndarray:
             )
             mode = "RGBA" if has_alpha else "RGB"
             values = np.asarray(picture.convert(mode), dtype=np.float64)
-    values[..., :3] = np.maximum(values[..., :3], MIN_VALUE)
     return values
 
 
@@ -703,7 +704,7 @@ class photo_filter:
         """
         if not isinstance(image, np.ndarray):
             image = read_gray(image)
-        image = np.maximum(np.asarray(image, dtype=np.float64), MIN_VALUE)
+        image = np.asarray(image, dtype=np.float64)
         return self._filter.apply(image, pad=self._pad, window=self._window)
 
     @staticmethod

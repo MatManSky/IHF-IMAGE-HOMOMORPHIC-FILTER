@@ -15,7 +15,7 @@ IHF — гомоморфная фильтрация изображений (Imag
                  ycbcr_to_rgb
     Прикладное:  temperature_gains, shift_temperature, make_colder,
                  make_warmer, white_balance, white_balance_gains,
-                 gray_world, gray_world_gains, balance
+                 gray_world, gray_world_gains, balance, make_E
     Фильтры:     get_filter, get_window
 
 Модуль ``filter`` не экспортируется через ``from homomorphic import *``,
@@ -56,6 +56,7 @@ from .processing import (
     gray_world,
     gray_world_gains,
     balance,
+    make_E,
 )
 
 __all__ = [
@@ -88,4 +89,5 @@ __all__ = [
     "gray_world",
     "gray_world_gains",
     "balance",
+    "make_E",
 ]
