@@ -127,7 +127,7 @@ import numpy as np
 from homomorphic.processing import white_balance, white_balance_gains, gray_world
 from homomorphic.photo import read_rgb, photo_filter
 
-photo = read_rgb("examples/white_paper.png")
+photo = read_rgb("examples/pic3_small.png")
 
 # WB по известному ROI: белый лист = brightest 60% кадра
 gray = photo.mean(axis=2)
