@@ -588,6 +588,7 @@ class photo_filter:
         denoise_radius: int = DENOISE_RADIUS,
         denoise_sigma_space: float = DENOISE_SIGMA_SPACE,
         denoise_sigma_range: float = DENOISE_SIGMA_RANGE,
+        use_float64: bool = False,
     ):
         """
         Параметры шумоподавления:
@@ -598,6 +599,7 @@ class photo_filter:
                 параметры bilateral; sigma_range задан в отсчётах шкалы
                 8 бит и автоматически масштабируется для вывода другой
                 разрядности на выходе из обработки
+            use_float64: True — быстрый float64-тракт фильтра
         """
         if filter_place not in DENOISE_PLACES:
             raise ValueError(
@@ -605,7 +607,8 @@ class photo_filter:
                 f"Доступные: {DENOISE_PLACES}."
             )
         self._filter = homomorphic_filter(
-            lf_filter, hf_filter, lf_gain, hf_gain, d0, order
+            lf_filter, hf_filter, lf_gain, hf_gain, d0, order,
+            use_float64=use_float64,
         )
         self._pad = pad
         self._window = window

@@ -4,8 +4,11 @@
 Архитектура (как словари типов в image.py — без ООП):
     - _filter_types — реестр фильтров: имя -> функция матрицы H(u,v)
     - _window_types — реестр окон: имя -> функция матрицы w(i,j)
-    - get_filter(name, n, m, **params) — матрица H (единственная точка входа)
-    - get_window(name, n, m) — матрица окна w
+    - get_filter(name, n, m, use_float64=False, **params) — матрица H
+      (единственная точка входа)
+    - get_window(name, n, m, use_float64=False, **params) — матрица окна w
+
+Функции принимают use_float64=False (MPFR, по умолчанию)
 
 Ссылки:
  1. Гонсалес Р. Цифровая обработка изображений / Р. Гонсалес, Р. Вудс. М.:
@@ -16,29 +19,43 @@ import inspect
 
 import gmpy2
 from gmpy2 import mpfr
+import numpy as np
 
 # Параметры фильтров по умолчанию
 D0_DEFAULT = None        # частота среза: None -> min(n,m)/4
 ORDER_DEFAULT = 2        # порядок фильтра
 RIPPLE_DB_DEFAULT = 1.0  # неравномерность Чебышёва в полосе, дБ
 
-def _allpass_matrix(n: int, m: int) -> list:
+
+def _allpass_matrix(n: int, m: int, use_float64: bool = False):
     """Allpass: H(u,v) = 1 — все частоты проходят без изменений."""
+    if use_float64:
+        return np.ones((n, m), dtype=np.float64)
     one = mpfr(1)
     return [[one] * m for _ in range(n)]
 
-def _squared_distances(n: int, m: int) -> tuple:
+
+def _squared_distances(n: int, m: int, use_float64: bool = False) -> tuple:
     """
-    Целые квадраты расстояний: du2 по строкам, dv2 по столбцам.
+    Квадраты расстояний: du^2 по строкам, dv^2 по столбцам.
     D(u,v) = sqrt(du^2 + dv^2), где du = min(u, n-u), dv = min(v, m-v)
     """
+    if use_float64:
+        rows = np.arange(n, dtype=np.float64)
+        cols = np.arange(m, dtype=np.float64)
+        du = np.minimum(rows, n - rows)
+        dv = np.minimum(cols, m - cols)
+        return du * du, dv * dv
     du2 = [min(u, n - u) ** 2 for u in range(n)]
     dv2 = [min(v, m - v) ** 2 for v in range(m)]
     return du2, dv2
 
 
-def _distance_matrix(n: int, m: int) -> list:
+def _distance_matrix(n: int, m: int, use_float64: bool = False):
     # Расстояние от частоты (u,v) до DC
+    if use_float64:
+        du2, dv2 = _squared_distances(n, m, True)
+        return np.sqrt(du2[:, None] + dv2[None, :])
     return _from_distance(n, m, lambda d: d)
 
 
@@ -85,24 +102,29 @@ def _from_distance(n: int, m: int, h_of_d) -> list:
     return out
 
 
-def _complement(lp: list) -> list:
+def _complement(lp, use_float64: bool = False):
     """
     Дополнение до 1: H = 1 − ФНЧ (получение ФВЧ из ФНЧ).
 
-    Нужно, чтобы не терялись и не дублировались частоты
+    Нужно, чтобы не терялись и не дублировались частоты.
     """
+    if use_float64:
+        return 1.0 - lp
     one = mpfr(1)
     return [[one - h for h in row] for row in lp]
 
 
-def _cutoff(d0, n: int, m: int):
+def _cutoff(d0, n: int, m: int, use_float64: bool = False):
     """
     Частота среза D0: явное значение — в пикселях,
     None (по умолчанию) — четверть min(n, m).
     """
     if d0 is None:
+        if use_float64:
+            return min(n, m) / 4.0
         return mpfr(min(n, m)) / 4
-    return mpfr(d0)
+    return float(d0) if use_float64 else mpfr(d0)
+
 
 # ФНЧ (низкие частоты — освещение)
 def _lp_butterworth_matrix(
@@ -110,12 +132,16 @@ def _lp_butterworth_matrix(
     m: int,
     d0: float = D0_DEFAULT,
     order: int = ORDER_DEFAULT,
-) -> list:
+    use_float64: bool = False,
+):
     """
     ФНЧ Баттерворта: H = 1 / (1 + (D/D0)^(2*order)).
-    Максимально гладкая АЧХ в полосе пропускания (без пульсаций);
+    Максимально гладкая АЧХ в полосе пропускания (без пульсаций)
     """
-    d0 = _cutoff(d0, n, m)
+    d0 = _cutoff(d0, n, m, use_float64)
+    if use_float64:
+        d = _distance_matrix(n, m, True)
+        return 1.0 / (1.0 + (d / d0) ** (2 * order))
     return _from_distance(n, m, lambda d: 1 / (1 + (d / d0) ** (2 * order)))
 
 
@@ -125,14 +151,26 @@ def _lp_chebyshev1_matrix(
     d0: float = D0_DEFAULT,
     order: int = ORDER_DEFAULT,
     ripple_db: float = RIPPLE_DB_DEFAULT,
-) -> list:
+    use_float64: bool = False,
+):
     """
     ФНЧ Чебышёва первого рода:
     |H| = 1 / sqrt(1 + eps^2 * T_order^2(D/D0)),
     eps = sqrt(10^(ripple_db/10) - 1)
     Равноволновая пульсация в полосе пропускания: усиление
     """
-    d0 = _cutoff(d0, n, m)
+    d0 = _cutoff(d0, n, m, use_float64)
+    if use_float64:
+        eps2 = 10.0 ** (ripple_db / 10.0) - 1.0
+        x = _distance_matrix(n, m, True) / d0
+        if order == 0:
+            t = np.ones_like(x)
+        else:
+            t_prev = np.ones_like(x)
+            t = x
+            for _ in range(2, order + 1):
+                t_prev, t = t, 2.0 * x * t - t_prev
+        return 1.0 / np.sqrt(1.0 + eps2 * t * t)
     eps2 = mpfr(10) ** (mpfr(ripple_db) / 10) - 1
     return _from_distance(
         n,
@@ -147,13 +185,17 @@ def _lp_gaussian_matrix(
     n: int,
     m: int,
     d0: float = D0_DEFAULT,
-) -> list:
+    use_float64: bool = False,
+):
     """
     ФНЧ Гаусса: H = exp(-D^2 / (2*D0^2)),
     на границе D = D0 = 1/sqrt(e) = ~0.607.
     Самый гладкий спад АЧХ, без пульсаций в полосе пропускания.
     """
-    d0 = _cutoff(d0, n, m)
+    d0 = _cutoff(d0, n, m, use_float64)
+    if use_float64:
+        d = _distance_matrix(n, m, True)
+        return np.exp(-(d * d) / (2.0 * d0 * d0))
     inv_2d0sq = 1 / (2 * d0 * d0)
     return _from_distance(n, m, lambda d: gmpy2.exp(-(d * d) * inv_2d0sq))
 
@@ -164,9 +206,11 @@ def _hp_butterworth_matrix(
     m: int,
     d0: float = D0_DEFAULT,
     order: int = ORDER_DEFAULT,
-) -> list:
+    use_float64: bool = False,
+):
     """ФВЧ Баттерворта: H = 1 − ФНЧ Баттерворта."""
-    return _complement(_lp_butterworth_matrix(n, m, d0, order))
+    return _complement(
+        _lp_butterworth_matrix(n, m, d0, order, use_float64), use_float64)
 
 
 def _hp_chebyshev1_matrix(
@@ -175,18 +219,24 @@ def _hp_chebyshev1_matrix(
     d0: float = D0_DEFAULT,
     order: int = ORDER_DEFAULT,
     ripple_db: float = RIPPLE_DB_DEFAULT,
-) -> list:
+    use_float64: bool = False,
+):
     """ФВЧ Чебышёва первого рода: H = 1 − ФНЧ Чебышёва."""
-    return _complement(_lp_chebyshev1_matrix(n, m, d0, order, ripple_db))
+    return _complement(
+        _lp_chebyshev1_matrix(n, m, d0, order, ripple_db, use_float64),
+        use_float64)
 
 
 def _hp_gaussian_matrix(
     n: int,
     m: int,
     d0: float = D0_DEFAULT,
-) -> list:
+    use_float64: bool = False,
+):
     """ФВЧ Гаусса: H = 1 − ФНЧ Гаусса."""
-    return _complement(_lp_gaussian_matrix(n, m, d0))
+    return _complement(
+        _lp_gaussian_matrix(n, m, d0, use_float64), use_float64)
+
 
 # Типы фильтров
 _filter_types = {
@@ -204,7 +254,8 @@ DEFAULT_LF_FILTER = "lp_butterworth"
 DEFAULT_HF_FILTER = "hp_butterworth"
 
 
-def get_filter(name: str, n: int, m: int, **params) -> list:
+def get_filter(name: str, n: int, m: int, use_float64: bool = False,
+               **params) -> list:
     """
     Получить матрицу H(u,v) размера n x m.
 
@@ -212,11 +263,14 @@ def get_filter(name: str, n: int, m: int, **params) -> list:
         name: имя фильтра из реестра
         n: количество строк
         m: количество столбцов
+        use_float64: False (по умолчанию) — матрица H из mpfr;
+              True — векторная float64-матрица numpy
         **params: параметры фильтра (d0, order, ripple_db); каждому
               фильтру передаются только те, что нужны
 
     Возвращает:
-        list: матрица H из mpfr (список списков)
+        list | numpy.ndarray: матрица H из mpfr (список списков) или
+        float64-массив (n, m) при use_float64=True
 
     Исключения:
         ValueError: если name не из реестра
@@ -228,14 +282,22 @@ def get_filter(name: str, n: int, m: int, **params) -> list:
         )
     matrix_of = _filter_types[name]
     declared = inspect.signature(matrix_of).parameters
-    return matrix_of(n, m,
-                     **{k: v for k, v in params.items() if k in declared})
+    kwargs = {k: v for k, v in params.items()
+              if k in declared and k != "use_float64"}
+    return matrix_of(n, m, use_float64=use_float64, **kwargs)
+
 
 # Оконные функции
 TAPER_DEFAULT = 0.5      # доля ширины скоса окна Тьюки
 
-def _hann_axis(length: int) -> list:
-    """Ось окна Ханна: w = 0.5 − 0.5*cos(2*pi*i/(length−1)), края → 0."""
+
+def _hann_axis(length: int, use_float64: bool = False):
+    """
+    Ось окна Ханна: w = 0.5 − 0.5*cos(2*pi*i/(length−1)), края → 0
+    """
+    if use_float64:
+        i = np.arange(length, dtype=np.float64)
+        return 0.5 - 0.5 * np.cos(2.0 * np.pi * i / max(length - 1, 1))
     half = mpfr(0.5)
     two_pi = 2 * gmpy2.const_pi()
     return [
@@ -244,13 +306,21 @@ def _hann_axis(length: int) -> list:
     ]
 
 
-def _tukey_axis(length: int, taper: float = TAPER_DEFAULT) -> list:
+def _tukey_axis(length: int, taper: float = TAPER_DEFAULT,
+                use_float64: bool = False):
     """
     Ось окна Тьюки: 1 в середине, косинусный скос шириной
     taper*(length−1)/2 с каждого края (taper → 0 — прямоугольник,
     taper = 1 — окно Ханна).
     """
     edge = int(round(taper * (length - 1) / 2))
+    if use_float64:
+        if edge < 1:
+            return np.ones(length, dtype=np.float64)
+        i = np.arange(edge, dtype=np.float64)
+        ramp = 0.5 - 0.5 * np.cos(np.pi * i / max(edge - 1, 1))
+        return np.concatenate(
+            [ramp, np.ones(length - 2 * edge), ramp[::-1]])
     if edge < 1:
         return [mpfr(1)] * length
     half = mpfr(0.5)
@@ -260,16 +330,22 @@ def _tukey_axis(length: int, taper: float = TAPER_DEFAULT) -> list:
     return ramp + [mpfr(1)] * (length - 2 * edge) + ramp[::-1]
 
 
-def _outer(row_axis: list, col_axis: list) -> list:
+def _outer(row_axis, col_axis, use_float64: bool = False):
+    # Внешнее произведение осей окна (строки × столбцы)
+    if use_float64:
+        return row_axis[:, None] * col_axis[None, :]
     return [[wx * wy for wy in col_axis] for wx in row_axis]
 
 
-def _hann_matrix(n: int, m: int) -> list:
-    return _outer(_hann_axis(n), _hann_axis(m))
+def _hann_matrix(n: int, m: int, use_float64: bool = False):
+    return _outer(_hann_axis(n, use_float64), _hann_axis(m, use_float64),
+                  use_float64)
 
 
-def _tukey_matrix(n: int, m: int, taper: float = TAPER_DEFAULT) -> list:
-    return _outer(_tukey_axis(n, taper), _tukey_axis(m, taper))
+def _tukey_matrix(n: int, m: int, taper: float = TAPER_DEFAULT,
+                  use_float64: bool = False):
+    return _outer(_tukey_axis(n, taper, use_float64),
+                  _tukey_axis(m, taper, use_float64), use_float64)
 
 
 _window_types = {
@@ -280,9 +356,22 @@ _window_types = {
 DEFAULT_WINDOW = "tukey"
 
 
-def get_window(name: str, n: int, m: int, **params) -> list:
+def get_window(name: str, n: int, m: int, use_float64: bool = False,
+               **params) -> list:
     """
     Получить матрицу окна w(i,j) размера n x m (1 — сигнал нетронут).
+
+    Параметры:
+        name: имя окна из реестра
+        n: количество строк
+        m: количество столбцов
+        use_float64: False (по умолчанию) — матрица из mpfr;
+              True — векторная float64-матрица numpy (быстрый тракт)
+        **params: параметры окна (taper); окну передаются только те,
+              что ему нужны
+
+    Возвращает:
+        list | numpy.ndarray: матрица окна из mpfr или float64-массив
 
     Исключения:
         ValueError: если name не из реестра
@@ -294,5 +383,6 @@ def get_window(name: str, n: int, m: int, **params) -> list:
         )
     matrix_of = _window_types[name]
     declared = inspect.signature(matrix_of).parameters
-    return matrix_of(n, m,
-                     **{k: v for k, v in params.items() if k in declared})
+    kwargs = {k: v for k, v in params.items()
+              if k in declared and k != "use_float64"}
+    return matrix_of(n, m, use_float64=use_float64, **kwargs)

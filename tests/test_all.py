@@ -41,6 +41,7 @@ import os
 import struct
 import sys
 import tempfile
+import warnings
 import zlib
 
 import numpy as np
@@ -2969,6 +2970,324 @@ def test_color_denoise_touches_only_luma():
     assert np.abs(y_off - y_before).max() > 0.5, "яркость не изменилась"
 
 
+
+
+# float64-тракт (use_float64=True) и pad=None
+
+
+def _scene_small(n=16, m=16):
+    # Небольшая синтетическая сцена I = E·R (float64)
+    _, _, src = image_mod.create_image("slow_changes", "chess", n, m)
+    return np.asarray(src, dtype=np.float64)
+
+
+def test_filtration_f64_matches_mpfr():
+    """АЧХ и окна в float64 (numpy) совпадают с MPFR-версиями."""
+    params = {"d0": 3.0, "order": 3, "ripple_db": 1.0}
+    for name in filtration._filter_types:
+        got = filtration.get_filter(name, 16, 12, use_float64=True,
+                                    **params)
+        ref = _real(filtration.get_filter(name, 16, 12, **params))
+        assert got.shape == (16, 12), f"{name}: форма {got.shape}"
+        assert np.abs(got - ref).max() < 1e-12, f"{name}: расхождение"
+    for name in filtration._window_types:
+        got = filtration.get_window(name, 16, 12, use_float64=True)
+        ref = _real(filtration.get_window(name, 16, 12))
+        assert got.shape == (16, 12), f"окно {name}: форма {got.shape}"
+        assert np.abs(got - ref).max() < 1e-12, f"окно {name}"
+
+
+def test_float64_matches_mpfr_apply():
+    """float64-тракт (БПФ numpy) согласован с MPFR на синтетике."""
+    src = _scene_small()
+    f64 = _filter(0.75, 2.0, d0=4.0, use_float64=True)
+    fmp = _filter(0.75, 2.0, d0=4.0)
+    for pad in (None, "zero", "reflect"):
+        got = f64.apply(src, pad=pad)
+        ref = fmp.apply(src, pad=pad)
+        assert got.dtype == np.int64, f"pad={pad}: dtype {got.dtype}"
+        assert np.array_equal(got, ref), f"pad={pad}: int64 различаются"
+        diff = np.abs(
+            f64.apply(src, pad=pad, as_float=True)
+            - fmp.apply(src, pad=pad, as_float=True)
+        ).max()
+        assert diff < 1e-9, f"pad={pad}: as_float расхождение {diff}"
+
+
+def test_float64_matches_mpfr_with_windows():
+    """Окна hann/tukey в float64 совпадают с MPFR (apply и split)."""
+    src = _scene_small()
+    for window in ("hann", "tukey"):
+        f64 = _filter(0.8, 1.6, d0=4.0, use_float64=True)
+        fmp = _filter(0.8, 1.6, d0=4.0)
+        assert np.array_equal(
+            f64.apply(src, pad="reflect", window=window),
+            fmp.apply(src, pad="reflect", window=window),
+        ), f"apply, окно {window}"
+        e64, r64 = f64.split(src, pad="reflect", window=window)
+        e2, r2 = fmp.split(src, pad="reflect", window=window)
+        assert np.abs(e64 - _real(e2)).max() < 1e-9, \
+            f"split E, окно {window}"
+        assert np.abs(r64 - _real(r2)).max() < 1e-9, \
+            f"split R, окно {window}"
+
+
+def test_float64_split_returns_float64():
+    """split в float64-тракте возвращает float64-массивы."""
+    src = _scene_small()
+    f64 = _filter(0.8, 1.6, d0=4.0, use_float64=True)
+    e_map, r_map = f64.split(src, pad="reflect")
+    assert e_map.shape == src.shape and r_map.shape == src.shape
+    assert e_map.dtype == np.float64 and r_map.dtype == np.float64
+    fmp = _filter(0.8, 1.6, d0=4.0)
+    e2, r2 = fmp.split(src, pad="reflect")
+    assert np.abs(e_map - _real(e2)).max() < 1e-9
+    assert np.abs(r_map - _real(r2)).max() < 1e-9
+
+
+def test_float64_unity_gain_is_transparent():
+    """Единичное усиление в float64-тракте не искажает кадр."""
+    src = np.random.default_rng(10).integers(1, 256, (12, 20))
+    src = src.astype(np.float64)
+    for pad in (None, "zero", "reflect"):
+        got = _filter(1.0, 1.0, use_float64=True).apply(src, pad=pad)
+        assert np.array_equal(got, src.astype(np.int64)), f"pad={pad}"
+
+
+def test_float64_zeros_and_negatives_stay_zero():
+    """Компенсация MIN_VALUE в float64: v <= 0 обнуляются на выходе."""
+    src = _scene_small().copy()
+    src[0, 0] = 0.0
+    src[3, 5] = -2.0
+    f = _filter(0.75, 2.0, d0=4.0, use_float64=True)
+    out = f.apply(src, pad="reflect")
+    assert out[0, 0] == 0 and out[3, 5] == 0
+    out_f = f.apply(src, pad="reflect", as_float=True)
+    assert out_f[0, 0] == 0.0 and out_f[3, 5] == 0.0
+    e_map, r_map = f.split(src, pad="reflect")
+    assert e_map[0, 0] == 0.0 and e_map[3, 5] == 0.0
+    assert r_map[0, 0] == 0.0 and r_map[3, 5] == 0.0
+
+
+def test_float64_pad_none_any_size():
+    """В float64 pad=None работает на не-степени двойки (БПФ numpy)."""
+    src = np.random.default_rng(11).uniform(1, 255, (10, 12))
+    got = _filter(0.75, 2.0, d0=3.0, use_float64=True).apply(src, pad=None)
+    assert got.shape == src.shape and got.dtype == np.int64
+    big = np.random.default_rng(12).uniform(1, 255, (100, 100))
+    out = _filter(0.75, 2.0, d0=30.0, use_float64=True).apply(
+        big, pad=None)
+    assert out.shape == (100, 100) and out.dtype == np.int64
+
+
+def test_float64_pad_none_is_cyclic():
+    """pad=None в float64 = циклическая свёртка n×m (без дополнения)."""
+    src = np.random.default_rng(13).uniform(1, 255, (10, 12))
+    f = _filter(0.75, 2.0, d0=3.0, use_float64=True)
+    got = f.apply(src, pad=None, as_float=True)
+    log = np.log2(src)
+    lp = filtration.get_filter("lp_butterworth", 10, 12, use_float64=True,
+                               d0=3.0, order=2, ripple_db=1.0)
+    a = np.fft.ifft2(np.fft.fft2(log) * lp).real
+    restored = float(f._resp_c0) * log + float(f._resp_c1) * a
+    ref = np.exp2(restored)
+    assert np.abs(got - ref).max() < 1e-9
+
+
+def test_mpfr_pad_none_warns_on_non_power_of_two():
+    """MPFR-тракт при pad=None на не-степени двойки предупреждает."""
+    src = np.random.default_rng(14).uniform(1, 255, (10, 12))
+    f = _filter(0.75, 2.0, d0=3.0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        f.apply(src, pad=None)
+    assert any(
+        issubclass(w.category, UserWarning) and "pad=None" in str(w.message)
+        for w in caught
+    ), "предупреждение о pad=None не выдано"
+
+
+def test_mpfr_pad_none_no_warning_on_power_of_two():
+    """На степени двойки (и при pad='reflect') предупреждения нет."""
+    src = _scene_small()
+    f = _filter(0.75, 2.0, d0=4.0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        f.apply(src, pad=None)
+        f.apply(src[:10, :12], pad="reflect")
+    assert not caught, \
+        f"лишние предупреждения: {[str(w.message) for w in caught]}"
+
+
+def test_float64_pad_none_no_warning():
+    """В float64-тракте pad=None на не-степени двойки не предупреждает."""
+    src = np.random.default_rng(15).uniform(1, 255, (10, 12))
+    f = _filter(0.75, 2.0, d0=3.0, use_float64=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        f.apply(src, pad=None)
+    assert not caught, \
+        f"лишние предупреждения: {[str(w.message) for w in caught]}"
+
+
+def test_float64_rejects_mpfr_input():
+    """float64-тракт не принимает mpfr-матрицу."""
+    mat = [[mpfr(1), mpfr(2)], [mpfr(3), mpfr(4)]]
+    f = _filter(0.75, 2.0, d0=2.0, use_float64=True)
+    assert _raises(ValueError, f.apply, mat, pad="reflect")
+    assert _raises(ValueError, f.split, mat, pad="reflect")
+
+
+def test_float64_as_float_rounding():
+    """float64: as_float=True — float64, int64 = floor(x + 0.5)."""
+    src = _scene_small()
+    f = _filter(0.75, 2.0, d0=4.0, use_float64=True)
+    raw = f.apply(src, pad="reflect", as_float=True)
+    rounded = f.apply(src, pad="reflect")
+    assert raw.dtype == np.float64 and rounded.dtype == np.int64
+    assert np.array_equal(rounded, np.floor(raw + 0.5).astype(np.int64))
+
+
+def test_float64_constant_response_skips_fft():
+    """Постоянная АЧХ (lf_gain = hf_gain) в float64 не считает БПФ."""
+    src = np.random.default_rng(20).integers(1, 256, (16, 16))
+    src = src.astype(np.float64)
+    f = _filter(1.0, 1.0, d0=4.0, use_float64=True)
+    got = f.apply(src, pad="reflect")
+    assert np.array_equal(got, src.astype(np.int64))
+    assert not f._lp_cache_f64, "АЧХ посчитана при c1 = 0"
+
+
+def test_float64_deterministic_and_no_input_mutation():
+    """float64-тракт детерминирован и не меняет входную матрицу."""
+    src = np.random.default_rng(19).uniform(1, 255, (16, 20))
+    original = src.copy()
+    f = _filter(0.75, 2.0, d0=4.0, use_float64=True)
+    first = f.apply(src, pad="reflect")
+    second = f.apply(src, pad="reflect")
+    assert np.array_equal(first, second)
+    assert np.array_equal(src, original), "входная матрица изменена"
+
+
+def test_use_float64_default_is_mpfr():
+    """По умолчанию тракт MPFR (use_float64=False) во всех входах."""
+    assert homomorphic_filter()._use_float64 is False
+    assert photo_mod.photo_filter()._filter._use_float64 is False
+    assert color_homomorphic_filter()._use_float64 is False
+
+
+def test_float64_photo_filter_matches_mpfr():
+    """photo_filter(use_float64=True) совпадает с MPFR-путём."""
+    src = _scene_small()
+    a = photo_mod.photo_filter(lf_gain=0.8, hf_gain=1.6, d0=4.0,
+                               use_float64=True).apply(src)
+    b = photo_mod.photo_filter(lf_gain=0.8, hf_gain=1.6,
+                               d0=4.0).apply(src)
+    assert np.array_equal(a, b)
+
+
+def test_float64_color_rgb_matches_mpfr():
+    """color_homomorphic_filter: float64-тракт = MPFR в режиме rgb."""
+    rgb = np.random.default_rng(16).uniform(1, 255, (16, 16, 3))
+    kw = dict(lf_gain=(0.9, 1.0, 1.1), hf_gain=1.5, d0=4.0,
+              pad="reflect")
+    a = color_homomorphic_filter(use_float64=True, **kw).apply(rgb)
+    b = color_homomorphic_filter(**kw).apply(rgb)
+    assert np.array_equal(a, b)
+    c = color_homomorphic_filter(use_float64=True, **kw).apply(
+        rgb, parallel=True)
+    assert np.array_equal(a, c), "параллельный float64-путь различается"
+
+
+def test_float64_color_ycbcr_matches_mpfr():
+    """color_homomorphic_filter: float64-тракт = MPFR в режиме ycbcr."""
+    rng = np.random.default_rng(17)
+    for shape in ((16, 16, 3), (16, 16, 4)):
+        rgb = rng.uniform(1, 255, shape)
+        for pad in (None, "reflect"):
+            for place in ("off", "before", "after"):
+                kw = dict(lf_gain=0.8, hf_gain=1.6, d0=4.0, mode="ycbcr",
+                          pad=pad, denoise=place != "off",
+                          filter_place=place)
+                a = color_homomorphic_filter(
+                    use_float64=True, **kw).apply(rgb)
+                b = color_homomorphic_filter(**kw).apply(rgb)
+                assert np.array_equal(a, b), (shape, pad, place)
+                assert a.dtype == np.int64
+
+
+def test_float64_color_rct_matches_mpfr():
+    """color_homomorphic_filter: float64-тракт = MPFR в режиме rct."""
+    rng = np.random.default_rng(18)
+    for shape in ((16, 16, 3), (16, 16, 4)):
+        rgb = rng.uniform(1, 255, shape)
+        for pad in (None, "reflect"):
+            for place in ("off", "before", "after"):
+                kw = dict(lf_gain=0.8, hf_gain=1.6, d0=4.0, mode="rct",
+                          pad=pad, denoise=place != "off",
+                          filter_place=place)
+                a = color_homomorphic_filter(
+                    use_float64=True, **kw).apply(rgb)
+                b = color_homomorphic_filter(**kw).apply(rgb)
+                assert np.array_equal(a, b), (shape, pad, place)
+                assert a.dtype == np.int64
+
+
+def test_float64_luma_conversions():
+    """YCbCr/RCT в float64: ndarray-тракт, round-trip RCT 0 LSB."""
+    from homomorphic.color_filter import (_rct_forward, _rct_inverse,
+                                          _rgb_to_ycbcr, _ycbcr_to_rgb)
+    rng = np.random.default_rng(19)
+    rgb = rng.integers(1, 256, (16, 24, 3)).astype(np.float64)
+    ycc = _rgb_to_ycbcr(rgb, use_float64=True)
+    assert isinstance(ycc, np.ndarray) and ycc.dtype == np.float64
+    back = _ycbcr_to_rgb(ycc, use_float64=True)
+    assert back.dtype == np.int64
+    assert np.array_equal(back, rgb.astype(np.int64))
+    rct = _rct_forward(rgb, use_float64=True)
+    assert isinstance(rct, np.ndarray) and rct.dtype == np.float64
+    assert np.array_equal(_rct_inverse(rct, use_float64=True),
+                          rgb.astype(np.int64))
+
+
+def test_float64_color_luma_pad_none_no_warning():
+    """pad=None в float64-тракте ycbcr/rct на 10x12 — без предупреждений."""
+    rng = np.random.default_rng(20)
+    rgb = rng.uniform(1, 255, (10, 12, 3))
+    for mode in ("ycbcr", "rct"):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = color_homomorphic_filter(
+                mode=mode, lf_gain=0.8, hf_gain=1.6, d0=4.0,
+                use_float64=True, pad=None).apply(rgb)
+        assert not caught, f"{mode}: {[str(w.message) for w in caught]}"
+        assert out.shape == (10, 12, 3) and out.dtype == np.int64
+
+
+def test_color_use_float64_rejects_use_mpfr():
+    """use_mpfr=True несовместим с use_float64=True (в т.ч. ycbcr/rct)."""
+    rgb = np.random.default_rng(21).uniform(1, 255, (8, 8, 3))
+    for mode in ("rgb", "ycbcr", "rct"):
+        f = color_homomorphic_filter(mode=mode, use_float64=True)
+        assert _raises(ValueError, f.apply, rgb, use_mpfr=True), mode
+
+
+def test_float64_processing_matches_mpfr():
+    """shift_temperature, white_balance, make_E: float64 = MPFR."""
+    rgb = np.random.default_rng(18).uniform(1, 255, (16, 16, 3))
+    kw = dict(d0=4.0)
+    assert np.array_equal(
+        processing.shift_temperature(rgb, 0.02, use_float64=True, **kw),
+        processing.shift_temperature(rgb, 0.02, **kw))
+    assert np.array_equal(
+        processing.make_E(rgb, mode="neutral", use_float64=True, **kw),
+        processing.make_E(rgb, mode="neutral", **kw))
+    assert np.array_equal(
+        processing.white_balance(rgb, use_float64=True, **kw),
+        processing.white_balance(rgb, **kw))
+    assert np.array_equal(
+        processing.white_balance(rgb, uniform=0.6, use_float64=True, **kw),
+        processing.white_balance(rgb, uniform=0.6, **kw))
 
 
 # Запуск без pytest

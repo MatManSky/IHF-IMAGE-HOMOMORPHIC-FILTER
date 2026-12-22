@@ -12,11 +12,13 @@ parallel=True — только параллельно, parallel=None —
     "rgb" (по умолчанию) — поканальная фильтрация, усиления задаются
         по каналам;
     "ycbcr" — кадр переводится в YCbCr (ITU-R BT.601)
-        в MPFR, фильтруется только яркость Y, кадр переводится обратно;
-        усиления должны быть скалярами;
+        в MPFR (или в float64 при use_float64=True), фильтруется только
+        яркость Y, кадр переводится обратно; усиления должны быть
+        скалярами;
     "rct" — кадр переводится в обратимое цветовое пространство RCT
-        (JPEG XS, ISO/IEC 21122) в MPFR, фильтруется только Y'',
-        Cr''/Cb'' не изменяются; усиления должны быть скалярами.
+        (JPEG XS, ISO/IEC 21122) в MPFR (или в float64 при
+        use_float64=True), фильтруется только Y'', Cr''/Cb'' не
+        изменяются; усиления должны быть скалярами.
         Y'' = (R+2G+B)/4, Cr'' = R-G, Cb'' = B-G; конверсия обратима
         точно (0 LSB), но веса яркости отличаются от BT.601.
 
@@ -98,8 +100,11 @@ def ycbcr_to_rgb(ycbcr: np.ndarray) -> np.ndarray:
     return np.stack([r, g, b], axis=2)
 
 
-def _rgb_to_ycbcr_mpfr(rgb: np.ndarray) -> list:
-    # (n, m, 3) float64 -> (n, m) кортежей mpfr (Y, Cb, Cr).
+def _rgb_to_ycbcr(rgb: np.ndarray, use_float64: bool = False):
+    # (n, m, 3) float64 -> (n, m) кортежей mpfr (Y, Cb, Cr) или
+    # float64-массив (n, m, 3) при use_float64=True.
+    if use_float64:
+        return rgb_to_ycbcr(np.asarray(rgb, dtype=np.float64))
     out = []
     for row in np.asarray(rgb, dtype=np.float64):
         line = []
@@ -112,19 +117,28 @@ def _rgb_to_ycbcr_mpfr(rgb: np.ndarray) -> list:
     return out
 
 
-def _y_of_ycbcr(ycbcr: list) -> list:
+def _y_of_ycbcr(ycbcr, use_float64: bool = False):
     # Матрица яркости из (Y, Cb, Cr) или (Y'', Cr'', Cb'')
+    if use_float64:
+        return ycbcr[:, :, 0]
     return [[px[0] for px in line] for line in ycbcr]
 
 
-def _merge_y(ycbcr: list, y_new: list) -> list:
-    # Заменить Y на отфильтрованный, сохранив Cb/Cr
+def _merge_y(ycbcr, y_new, use_float64: bool = False):
+    # Заменить Y на отфильтрованный, сохранив Cb/Cr (или Cr''/Cb'')
+    if use_float64:
+        return np.stack([np.asarray(y_new, dtype=np.float64),
+                         ycbcr[:, :, 1], ycbcr[:, :, 2]], axis=2)
     return [[(yv, px[1], px[2]) for px, yv in zip(line, ynew)]
             for line, ynew in zip(ycbcr, y_new)]
 
 
-def _ycbcr_to_rgb_mpfr(ycbcr: list) -> np.ndarray:
-    # (n, m) кортежей mpfr (Y, Cb, Cr) -> int64 (n, m, 3).
+def _ycbcr_to_rgb(ycbcr, use_float64: bool = False) -> np.ndarray:
+    # (n, m) кортежей mpfr (Y, Cb, Cr) -> int64 (n, m, 3);
+    # use_float64=True — numpy float64-тракт.
+    if use_float64:
+        rgb = ycbcr_to_rgb(ycbcr)
+        return np.floor(rgb + 0.5).astype(np.int64)
     floor = gmpy2.floor
     half = _HALF
     out = []
@@ -140,9 +154,15 @@ def _ycbcr_to_rgb_mpfr(ycbcr: list) -> np.ndarray:
     return np.array(out, dtype=np.int64)
 
 
-def _rct_forward(rgb: np.ndarray) -> list:
-    # (n, m, 3) float64 -> (n, m) кортежей mpfr (Y'', Cr'', Cb'').
+def _rct_forward(rgb: np.ndarray, use_float64: bool = False):
+    # (n, m, 3) float64 -> (n, m) кортежей mpfr (Y'', Cr'', Cb'') или
+    # float64-массив (n, m, 3) при use_float64=True.
     # Коэффициенты — степени двойки, поэтому точно и обратимо
+    if use_float64:
+        rgb = np.asarray(rgb, dtype=np.float64)
+        r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+        y = (r + 2.0 * g + b) / 4.0
+        return np.stack([y, r - g, b - g], axis=2)
     out = []
     for row in np.asarray(rgb, dtype=np.float64):
         line = []
@@ -154,14 +174,14 @@ def _rct_forward(rgb: np.ndarray) -> list:
     return out
 
 
-def _merge_y_rct(rct: list, y_new: list) -> list:
-    # Заменить Y'' на отфильтрованный, сохранив Cr''/Cb''
-    return [[(yv, px[1], px[2]) for px, yv in zip(line, ynew)]
-            for line, ynew in zip(rct, y_new)]
-
-
-def _rct_inverse(rct: list) -> np.ndarray:
-    # (n, m) кортежей mpfr (Y'', Cr'', Cb'') -> int64 (n, m, 3).
+def _rct_inverse(rct, use_float64: bool = False) -> np.ndarray:
+    # (n, m) кортежей mpfr (Y'', Cr'', Cb'') -> int64 (n, m, 3);
+    # use_float64=True — numpy float64-тракт.
+    if use_float64:
+        y, cr, cb = rct[:, :, 0], rct[:, :, 1], rct[:, :, 2]
+        g = y - (cr + cb) / 4.0
+        out = np.stack([cr + g, g, cb + g], axis=2)
+        return np.floor(out + 0.5).astype(np.int64)
     floor = gmpy2.floor
     half = _HALF
     out = []
@@ -178,9 +198,9 @@ def _rct_inverse(rct: list) -> np.ndarray:
 def _filter_channel(job) -> np.ndarray:
     # Рабочая функция пула: фильтрация одного канала в дочернем процессе.
     (channel, lf_filter, hf_filter, lf_gain, hf_gain, d0, order,
-     pad, window, use_mpfr) = job
+     pad, window, use_mpfr, use_float64) = job
     single = homomorphic_filter(lf_filter, hf_filter, lf_gain, hf_gain,
-                                d0, order)
+                                d0, order, use_float64=use_float64)
     if use_mpfr:
         # mpfr-путь: float64 → mpfr-матрица → log2 → БПФ → exp2(mpfr)
         mpfr_matrix = [[mpfr(v) for v in row]
@@ -254,6 +274,7 @@ class color_homomorphic_filter:
         denoise_radius: int = 2,
         denoise_sigma_space: float = 1.0,
         denoise_sigma_range: float = 15.0,
+        use_float64: bool = False,
     ):
         """
         Параметры шумоподавления (только для режимов "ycbcr" и "rct"):
@@ -261,6 +282,9 @@ class color_homomorphic_filter:
             filter_place: "off" | "before" | "after" | "before_and_after"
             denoise_radius / denoise_sigma_space / denoise_sigma_range:
                 параметры bilateral в шкале яркости 0..255
+            use_float64: True — быстрый float64-тракт фильтра (БПФ numpy)
+                во всех режимах (в "ycbcr"/"rct" преобразование цвета
+                тоже в float64); False — MPFR-тракт
 
         Исключения:
             ValueError: если mode неизвестен, усиления не скаляры в
@@ -297,6 +321,7 @@ class color_homomorphic_filter:
         self._pad = pad
         self._window = window
         self._mode = mode
+        self._use_float64 = bool(use_float64)
         self._denoise = bool(denoise)
         self._filter_place = filter_place
         self._denoise_params = {
@@ -319,7 +344,8 @@ class color_homomorphic_filter:
         for lf, hf in zip(self._lf_gain, self._hf_gain):
             if (lf, hf) not in self._filters:
                 self._filters[(lf, hf)] = homomorphic_filter(
-                    lf_filter, hf_filter, lf, hf, d0, order)
+                    lf_filter, hf_filter, lf, hf, d0, order,
+                    use_float64=use_float64)
 
     def apply(self, image: np.ndarray,
               parallel: bool = None,
@@ -338,6 +364,10 @@ class color_homomorphic_filter:
                    use_mpfr: True — mpfr-тракт для RGB (log2/exp2 над mpfr,
                    round_away на выходе); False — float64-путь
                    (exp2 через _antilogarithm). По умолчанию False.
+                   Несовместим с use_float64=True у фильтра.
+                   При use_float64=True фильтр считает канал в float64
+                   (np.fft.fft2/ifft2, np.log2/exp2) — быстро для любых
+                   размеров, включая pad=None.
 
         Возвращает:
             numpy.ndarray: результат (int64, формы входа); альфа
@@ -353,6 +383,11 @@ class color_homomorphic_filter:
             raise ValueError(
                 f"Ожидается цветное изображение формы (n, m, {CHANNELS}) "
                 f"или (n, m, {CHANNELS + 1}), получена форма {image.shape}"
+            )
+        if use_mpfr and self._use_float64:
+            raise ValueError(
+                "use_mpfr=True несовместим с use_float64=True у фильтра: "
+                "выберите один тракт точности"
             )
         rgb = image[:, :, :CHANNELS]
         if self._mode == "ycbcr":
@@ -370,31 +405,33 @@ class color_homomorphic_filter:
 
     def _apply_ycbcr(self, rgb: np.ndarray) -> np.ndarray:
         # Фильтруется только Y, Cb/Cr не изменяются.
-        ycc = _rgb_to_ycbcr_mpfr(rgb)
+        use_float64 = self._use_float64
+        ycc = _rgb_to_ycbcr(rgb, use_float64)
         lf, hf = self._lf_gain[0], self._hf_gain[0]
         single = self._filters[(lf, hf)]
-        y_mat = _y_of_ycbcr(ycc)
+        y_mat = _y_of_ycbcr(ycc, use_float64)
         if self._stage_active("before"):
             y_mat = self._denoise_y(y_mat)
         y_new = single.apply(y_mat, pad=self._pad,
                              window=self._window, as_float=True)
         if self._stage_active("after"):
             y_new = self._denoise_y(y_new)
-        return _ycbcr_to_rgb_mpfr(_merge_y(ycc, y_new))
+        return _ycbcr_to_rgb(_merge_y(ycc, y_new, use_float64), use_float64)
 
     def _apply_rct(self, rgb: np.ndarray) -> np.ndarray:
         # Фильтруется только Y'' (RCT), Cr''/Cb'' не изменяются.
-        rct = _rct_forward(rgb)
+        use_float64 = self._use_float64
+        rct = _rct_forward(rgb, use_float64)
         lf, hf = self._lf_gain[0], self._hf_gain[0]
         single = self._filters[(lf, hf)]
-        y_mat = _y_of_ycbcr(rct)
+        y_mat = _y_of_ycbcr(rct, use_float64)
         if self._stage_active("before"):
             y_mat = self._denoise_y(y_mat)
         y_new = single.apply(y_mat, pad=self._pad,
                              window=self._window, as_float=True)
         if self._stage_active("after"):
             y_new = self._denoise_y(y_new)
-        return _rct_inverse(_merge_y_rct(rct, y_new))
+        return _rct_inverse(_merge_y(rct, y_new, use_float64), use_float64)
 
     def _stage_active(self, stage: str) -> bool:
         # Активен ли denoise на данном этапе ("before"/"after")
@@ -404,15 +441,19 @@ class color_homomorphic_filter:
             return self._filter_place in ("before", "before_and_after")
         return self._filter_place in ("after", "before_and_after")
 
-    def _denoise_y(self, y_matrix: list) -> list:
+    def _denoise_y(self, y_matrix):
         """
-        Билатерный фильтр матрицы яркости (mpfr-список или float64).
+        Билатерный фильтр матрицы яркости (float64-массив или mpfr-список).
 
-        Преобразует к float64, применяет photo.bilateral, возвращает
-        mpfr-список той же формы.
+        Для float64-массива (use_float64=True) возвращает float64-массив;
+        для mpfr-списка переводит в float64, применяет photo.bilateral
+        и возвращает mpfr-список той же формы.
         """
         from .photo import bilateral
 
+        if isinstance(y_matrix, np.ndarray):
+            return bilateral(np.asarray(y_matrix, dtype=np.float64),
+                             **self._denoise_params)
         float_arr = np.array(
             [[float(v) for v in line] for line in y_matrix],
             dtype=np.float64,
@@ -448,14 +489,14 @@ class color_homomorphic_filter:
             jobs = [
                 (rgb[:, :, k], self._lf_filter, self._hf_filter,
                  self._lf_gain[k], self._hf_gain[k], self._d0, self._order,
-                 self._pad, self._window, True)
+                 self._pad, self._window, True, False)
                 for k in range(CHANNELS)
             ]
         else:
             jobs = [
                 (rgb[:, :, k], self._lf_filter, self._hf_filter,
                  self._lf_gain[k], self._hf_gain[k], self._d0, self._order,
-                 self._pad, self._window, False)
+                 self._pad, self._window, False, self._use_float64)
                 for k in range(CHANNELS)
             ]
         try:

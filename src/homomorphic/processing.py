@@ -41,6 +41,7 @@ def shift_temperature(
     order: int = filtration.ORDER_DEFAULT,
     pad: str = "reflect",
     window: str = None,
+    use_float64: bool = False,
 ) -> np.ndarray:
     """
     Сдвинуть температуру освещения цветного изображения.
@@ -50,7 +51,7 @@ def shift_temperature(
                поднимает и обнуляет на выходе сам гомоморфный фильтр)
         temperature: > 0 — холоднее, < 0 — теплее (|temperature| < 1)
         остальные: как у color_homomorphic_filter (фильтры, hf_gain,
-                   d0, order, pad, window)
+                   d0, order, pad, window, use_float64)
 
     Возвращает:
         numpy.ndarray: int64 формы (n, m, 3); диапазон не ограничен 0..255,
@@ -58,7 +59,7 @@ def shift_temperature(
     """
     f = color_homomorphic_filter(
         lf_filter, hf_filter, temperature_gains(temperature), hf_gain,
-        d0, order, pad, window,
+        d0, order, pad, window, use_float64=use_float64,
     )
     return f.apply(image)
 
@@ -158,7 +159,7 @@ def white_balance(image: np.ndarray, mask=None, uniform: float = 1.0,
                  сжимается только вариация света, а не цвет.
         hf_gain: усиление деталей (1.0 — не трогать)
         **params: как у color_homomorphic_filter (lf_filter, hf_filter,
-                  d0, order, pad, window)
+                  d0, order, pad, window, use_float64)
 
     Возвращает:
         numpy.ndarray: int64 формы входа; диапазон не ограничен 0..255,
@@ -190,11 +191,13 @@ def white_balance(image: np.ndarray, mask=None, uniform: float = 1.0,
     order = params.get("order", filtration.ORDER_DEFAULT)
     pad = params.get("pad", "reflect")
     window = params.get("window")
+    use_float64 = params.get("use_float64", False)
 
     out = []
     for k in range(CHANNELS):
         core = homomorphic_filter(lf_filter, hf_filter,
-                                  uniform * gains[k], hf_gain, d0, order)
+                                  uniform * gains[k], hf_gain, d0, order,
+                                  use_float64=use_float64)
         out.append(core.apply(rgb[..., k], pad=pad, window=window,
                               as_float=True))
     return np.floor(np.stack(out, axis=2) * restore + 0.5).astype(np.int64)
@@ -231,9 +234,11 @@ def balance(values: np.ndarray) -> str:
 
 
 def _split_illumination(values: np.ndarray, lf_filter: str, hf_filter: str,
-                        d0: float, order: int, pad: str, window: str):
+                        d0: float, order: int, pad: str, window: str,
+                        use_float64: bool = False):
     # Карты E (освещённости) и R (коэффициента отражения) по каналам
-    f = homomorphic_filter(lf_filter, hf_filter, d0=d0, order=order)
+    f = homomorphic_filter(lf_filter, hf_filter, d0=d0, order=order,
+                           use_float64=use_float64)
     e_maps, r_maps = [], []
     for k in range(CHANNELS):
         e_map, r_map = f.split(values[..., k], pad=pad, window=window)
@@ -256,6 +261,7 @@ def make_E(
     order: int = filtration.ORDER_DEFAULT,
     pad: str = "reflect",
     window: str = None,
+    use_float64: bool = False,
 ) -> np.ndarray:
     """
     Заменить освещённость в кадре E на другую.
@@ -277,6 +283,8 @@ def make_E(
         lf_filter, hf_filter: пара ФНЧ/ФВЧ одной семьи (по умолчанию
               гауссовские: самый гладкий спад АЧХ)
         d0, order, pad, window: как у homomorphic_filter
+        use_float64: True — быстрый float64-тракт (БПФ numpy) для
+              разделения E/R; False (по умолчанию) — MPFR
 
     Возвращает:
         numpy.ndarray: int64 формы входа; диапазон не ограничен 0..255,
@@ -305,7 +313,7 @@ def make_E(
     n, m = rgb.shape[:2]
 
     e_maps, r_maps = _split_illumination(rgb, lf_filter, hf_filter, d0,
-                                         order, pad, window)
+                                         order, pad, window, use_float64)
 
     if mode == "pixel":
         if not (0 <= x < m and 0 <= y < n):

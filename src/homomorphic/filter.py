@@ -1,7 +1,7 @@
 """
 Модуль для гомоморфной фильтрации изображений.
 
-Обработка ведётся в арифметике произвольной точности (MPFR),
+По умолчанию обработка ведётся в арифметике произвольной точности (MPFR),
 64-битный numpy используется только для входной/выходной матрицы:
 
     1. Логарифмирование log2 (mpfr)
@@ -13,6 +13,9 @@
      7. Компенсация: пикселы, поднятые до MIN_VALUE перед log2,
          обнуляются на выходе
 
+При use_float64=True тракт считается в float64 (numpy);
+pad=None пока допустим только для этого режима.
+
 Ссылки:
  1. Гонсалес Р. Цифровая обработка изображений / Р. Гонсалес, Р. Вудс. М.:
     Техносфера, 2012. 1104 с.;
@@ -22,7 +25,11 @@
  3. Oppenheim A.V. Nonlinear Filtering of Multiplied and Convolved Signals /
     A.V. Oppenheim, R.W. Schafer, T.G. Stockham // Proceedings of the IEEE.
     1968, Vol. 56, No. 8. P. 1264–1291;
+ 4. IEEE Std 754-2019. IEEE Standard for Floating-Point Arithmetic.
+    New York: IEEE, 2019. 84 p.
 """
+
+import warnings
 
 import numpy as np
 import gmpy2
@@ -195,16 +202,20 @@ def _next_power_of_two(size: int) -> int:
     return 1 << (size - 1).bit_length()
 
 
-def _mul_rows(data: list, weights: list) -> list:
-    # Поэлементное умножение двух матриц
+def _mul_rows(data, weights):
+    # Поэлементное умножение двух матриц (mpfr-списки или ndarray)
+    if isinstance(data, np.ndarray):
+        return data * weights
     return [
         [v * w for v, w in zip(row, weight_row)]
         for row, weight_row in zip(data, weights)
     ]
 
 
-def _div_rows(data: list, weights: list) -> list:
+def _div_rows(data, weights):
     # Компенсация окна: деление, ограниченное снизу _WINDOW_FLOOR
+    if isinstance(data, np.ndarray):
+        return data / np.maximum(weights, float(_WINDOW_FLOOR))
     return [
         [v / (w if w > _WINDOW_FLOOR else _WINDOW_FLOOR)
          for v, w in zip(row, weight_row)]
@@ -221,38 +232,63 @@ def _validate_pad(mode: str) -> None:
         )
 
 
-def _pad_to_power_of_two(data: list, mode: str = "zero") -> list:
+def _pad_to_power_of_two(data, mode: str = "zero"):
     """
     Дополнить кадр до степени двойки:
     1) "zero": нулями в лог области;
     2) "reflect": зеркально, с повтором края.
+
+    data — список списков mpfr/mpc либо numpy-массив (float64-тракт)
     """
     _validate_pad(mode)
-    rows, cols = len(data), len(data[0])
+    is_array = isinstance(data, np.ndarray)
+    if is_array:
+        rows, cols = data.shape
+    else:
+        rows, cols = len(data), len(data[0])
     target_rows = _next_power_of_two(rows)
     target_cols = _next_power_of_two(cols)
 
     if target_cols > cols:
         if mode == "zero":
-            extra = [mpc(0)] * (target_cols - cols)
-            data = [list(row) + extra for row in data]
+            if is_array:
+                blank = np.zeros((rows, target_cols - cols),
+                                 dtype=data.dtype)
+                data = np.concatenate([data, blank], axis=1)
+            else:
+                extra = [mpc(0)] * (target_cols - cols)
+                data = [list(row) + extra for row in data]
         else:
             mirror = [cols - 1 - k % cols for k in range(target_cols - cols)]
-            data = [list(row) + [row[j] for j in mirror] for row in data]
+            if is_array:
+                data = np.concatenate([data, data[:, mirror]], axis=1)
+            else:
+                data = [list(row) + [row[j] for j in mirror] for row in data]
 
     if target_rows > rows:
         if mode == "zero":
-            blank = [mpc(0)] * target_cols
-            extra = [list(blank) for _ in range(target_rows - rows)]
-            data = list(data) + extra
+            if is_array:
+                blank = np.zeros((target_rows - rows, target_cols),
+                                 dtype=data.dtype)
+                data = np.concatenate([data, blank], axis=0)
+            else:
+                blank = [mpc(0)] * target_cols
+                extra = [list(blank) for _ in range(target_rows - rows)]
+                data = list(data) + extra
         else:
             mirror = [rows - 1 - k % rows for k in range(target_rows - rows)]
-            data = list(data) + [list(data[j]) for j in mirror]
+            if is_array:
+                data = np.concatenate([data, data[mirror, :]], axis=0)
+            else:
+                data = list(data) + [list(data[j]) for j in mirror]
 
     return data
 
-def _crop(data: list, n: int, m: int) -> list:
+
+def _crop(data, n: int, m: int):
     """Отсечь дополнение: обратно к форме исходного кадра."""
+    if isinstance(data, np.ndarray):
+        return data[:n, :m]
     return [row[:m] for row in data[:n]]
 
 
@@ -326,6 +362,9 @@ class homomorphic_filter:
     Кадр произвольного размера для БПФ radix-2 дополняется:
     f.apply(photo, pad="zero") или f.apply(photo, pad="reflect")
 
+    В MPFR-тракте pad=None на не-степени двойки уходит в прямое ДПФ
+    O(n²) и выдаёт предупреждение.
+
     Если кадр приходит и уходит в MPFR (цвет в YCbCr),
     применяется apply_mpfr: без промежуточных округлений.
     """
@@ -339,6 +378,7 @@ class homomorphic_filter:
         d0: float = filtration.D0_DEFAULT,
         order: int = filtration.ORDER_DEFAULT,
         ripple_db: float = filtration.RIPPLE_DB_DEFAULT,
+        use_float64: bool = False,
     ):
         # Пара ФНЧ и ФВЧ должна быть согласована
         if not (
@@ -377,6 +417,9 @@ class homomorphic_filter:
             self._lf_gain, self._hf_gain)
         # Кэш матрицы ФНЧ по размеру спектра
         self._lp_cache: dict = {}
+        self._lp_cache_f64: dict = {}
+        # Быстрый тракт float64 (БПФ numpy); по умолчанию MPFR
+        self._use_float64 = bool(use_float64)
 
     def _lifted_pixels(self, image, mpfr_in: bool, n: int, m: int):
         # Пикселы, которые _logarithm поднимет до MIN_VALUE перед log2.
@@ -413,13 +456,16 @@ class homomorphic_filter:
             return hf_gain, lf_gain, lf
         return hf_gain, lf_gain - hf_gain, lf
 
-    def _get_lp_matrix(self, size: tuple) -> list:
-        # Матрица ФНЧ семьи H(u,v) с кэшем по размеру спектра
-        lp_matrix = self._lp_cache.get(size)
+    def _get_lp_matrix(self, size: tuple, use_float64: bool = False):
+        # Матрица ФНЧ семьи H(u,v) с кэшем по размеру спектра;
+        # use_float64=True — векторная float64-матрица (отдельный кэш)
+        cache = self._lp_cache_f64 if use_float64 else self._lp_cache
+        lp_matrix = cache.get(size)
         if lp_matrix is None:
             lp_matrix = filtration.get_filter(
-                self._lp_name, *size, **self._filter_params)
-            self._lp_cache[size] = lp_matrix
+                self._lp_name, size[0], size[1], use_float64=use_float64,
+                **self._filter_params)
+            cache[size] = lp_matrix
         return lp_matrix
 
     def _get_response(self, size: tuple, verbose: bool) -> tuple:
@@ -465,10 +511,15 @@ class homomorphic_filter:
                    матрица mpfr-значений проходит весь процесс в MPFR)
             pad: "zero" — дополнить кадр нулями до степени двойки,
                  "reflect" — дополнить зеркально;
+                 None — без дополнения (в MPFR-тракте на не-степени
+                 двойки — прямое ДПФ O(n²) с предупреждением;
+                 в float64-тракте быстро для любых размеров)
             window: имя окна из filtration, после ОБПФ окно компенсируется
             as_float: False (по умолчанию) — int64 с округлением;
                       True — без округления: float64 при numpy-входе,
                       матрица mpfr при mpfr-входе
+
+        При use_float64=True фильтр считается в float64 (numpy).
 
         Возвращает:
             numpy.ndarray: результат в формате входной матрицы (int64
@@ -514,12 +565,17 @@ class homomorphic_filter:
                    проходит весь процесс в MPFR)
             pad: "zero" — дополнить кадр нулями до степени двойки,
                  "reflect" — дополнить зеркально;
+                 None — без дополнения (в MPFR-тракте на не-степени
+                 двойки — прямое ДПФ O(n²) с предупреждением;
+                 в float64-тракте быстро для любых размеров);
             window: имя окна из filtration, после ОБПФ окно компенсируется
 
         Возвращает:
             (e_map, r_map): float64-матрицы (n, m) при numpy-входе,
             списки списков mpfr при mpfr-входе; пикселы, поднятые
             до MIN_VALUE перед log2, компенсированы как в apply
+
+        При use_float64=True фильтр считается в float64 (numpy).
 
         Исключения:
             ValueError: если форма входной матрицы не (n, m)
@@ -587,32 +643,56 @@ class homomorphic_filter:
                             если need_lp = False (АЧХ постоянна);
             lifted        — пикселы, поднятые до MIN_VALUE перед log2;
             window_matrix — матрица окна либо None.
+
+        При use_float64=True данные — numpy-массивы float64, БПФ —
+        np.fft.fft2/ifft2 (pocketfft, любые размеры), mpfr_in = False.
         """
-        _setup_precision()
-        mpfr_in = _is_mpfr_matrix(image)
-        if not mpfr_in:
-            image = np.asarray(image)
+        use_float64 = self._use_float64
+        if use_float64:
+            if _is_mpfr_matrix(image):
+                raise ValueError(
+                    "use_float64=True не принимает mpfr-матрицу: "
+                    "используйте numpy-вход или use_float64=False"
+                )
+            image = np.asarray(image, dtype=np.float64)
             if image.ndim != 2:
                 raise ValueError(
                     f"Ожидается одноканальное изображение формы (n, m), "
                     f"получена форма {image.shape}"
                 )
             n, m = image.shape
+            mpfr_in = False
         else:
-            n, m = len(image), len(image[0])
+            _setup_precision()
+            mpfr_in = _is_mpfr_matrix(image)
+            if not mpfr_in:
+                image = np.asarray(image)
+                if image.ndim != 2:
+                    raise ValueError(
+                        f"Ожидается одноканальное изображение формы (n, m), "
+                        f"получена форма {image.shape}"
+                    )
+                n, m = image.shape
+            else:
+                n, m = len(image), len(image[0])
 
         if pad is not None:
             _validate_pad(pad)
 
         report("input I", image)
-        # 1. Логарифмирование
+        # 1. Логарифмирование: поднимаются только v <= 0 (как в MPFR),
+        #    дробные в (0, MIN_VALUE) не трогаются
         lifted = self._lifted_pixels(image, mpfr_in, n, m)
-        log_data = self._logarithm(image)
+        if use_float64:
+            log_data = np.log2(np.where(lifted, MIN_VALUE, image))
+        else:
+            log_data = self._logarithm(image)
         report("log2(I)", log_data)
 
         # Окно и дополнение до степени двойки
         window_matrix = (
-            filtration.get_window(window, n, m) if window is not None else None
+            filtration.get_window(window, n, m, use_float64=use_float64)
+            if window is not None else None
         )
         if window_matrix is not None:
             windowed = _mul_rows(log_data, window_matrix)
@@ -627,16 +707,35 @@ class homomorphic_filter:
                 report(f"addition to the power of two ('{pad}')", padded)
             else:
                 padded = windowed
+                if not use_float64 and (
+                    (n & (n - 1)) != 0 or (m & (m - 1)) != 0
+                ):
+                    warnings.warn(
+                        "pad=None в MPFR-тракте на размере не-степени "
+                        "двойки использует прямое ДПФ O(n²) и может "
+                        "работать долго; используйте "
+                        "pad='reflect' или use_float64=True",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             # 2. Прямое БПФ
-            spectrum = _fft_2d(padded, inverse=False)
+            if use_float64:
+                spectrum = np.fft.fft2(padded)
+            else:
+                spectrum = _fft_2d(padded, inverse=False)
             report("FFT", spectrum)
             # 3. Обработка спектра
-            lp = self._get_lp_matrix((len(padded), len(padded[0])))
+            size = (padded.shape if use_float64
+                    else (len(padded), len(padded[0])))
+            lp = self._get_lp_matrix(size, use_float64)
             report(f"AFC LPF '{self._lp_name}'", lp)
             spectrum = _mul_rows(spectrum, lp)
             report("S·LPF", spectrum)
             # 4. Обратное БПФ через ФНЧ
-            a = _fft_2d(spectrum, inverse=True)
+            if use_float64:
+                a = np.fft.ifft2(spectrum)
+            else:
+                a = _fft_2d(spectrum, inverse=True)
             report("inverse FFT (LPF)", a)
             # Анти-дополнение до степени двойки
             a = _crop(a, n, m)
@@ -650,6 +749,11 @@ class homomorphic_filter:
     def _combine(coeffs, windowed, a):
         # Результат в log-области: c0·окно + c1·A
         c0, c1 = coeffs
+        if isinstance(windowed, np.ndarray):
+            c0, c1 = float(c0), float(c1)
+            if a is None:
+                return c0 * windowed
+            return c0 * windowed + c1 * a
         if a is None:
             return [[c0 * v for v in row] for row in windowed]
         return [[c0 * w + c1 * av for w, av in zip(w_row, a_row)]
@@ -670,6 +774,27 @@ class homomorphic_filter:
 
     def _finish(self, restored, lifted, mpfr_in, n, m, as_float, report):
         # 5-7. Антилогарифмирование, округление и компенсация MIN_VALUE
+        if self._use_float64:
+            # 5-6. float64-тракт: exp2, округление
+            with np.errstate(over="ignore", invalid="ignore"):
+                y = np.exp2(np.real(restored))
+            report("exp2 and rounding", y)
+            if as_float:
+                result = np.asarray(y, dtype=np.float64)
+            else:
+                with np.errstate(over="ignore", invalid="ignore"):
+                    rounded = np.floor(y + 0.5)
+                # IEEE 754: NaN -> 0, переполнение -> насыщение int64
+                limit = float(np.iinfo(np.int64).max)
+                rounded = np.nan_to_num(rounded, nan=0.0, posinf=limit,
+                                        neginf=0.0)
+                result = np.clip(rounded, 0.0, limit).astype(np.int64)
+            # 7. Компенсация MIN_VALUE
+            if lifted.any():
+                result = result.copy()
+                result[lifted] = 0.0 if as_float else 0
+                report("MIN_VALUE compensation", result)
+            return result
         if mpfr_in:
             # 5. Антилогарифмирование exp2 (mpfr)
             result = _exp2_rows(restored, n, m)

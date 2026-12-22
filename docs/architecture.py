@@ -27,7 +27,7 @@ LANGS = {
         "title": "IHF — архитектура программного комплекса "
                  "гомоморфной фильтрации",
         "tests": ("tests/test_all.py",
-                  "191 тестов инвариантов;\nsynthetic_images.py —\n"
+                  "215 тестов инвариантов;\nsynthetic_images.py —\n"
                   "сцены для тестов"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
@@ -44,15 +44,15 @@ LANGS = {
                               "набор типов E и R"),
         "color_filter": ("color_filter.py", "color_homomorphic_filter\n"
                          "(n, m, 3): mode = rgb | ycbcr | rct\n"
-                         "ycbcr/rct: фильтр только яркость,\n"
-                         "усиления — только скаляр"),
+                         "use_float64 — везде; ycbcr/rct — MPFR|float64\n"
+                         "усиления: rgb — по каналам, ycbcr/rct — скаляр"),
         "photo": ("photo.py", "read_gray/write_gray, read_rgb/write_rgb\n"
-                              "photo_filter\n"
+                              "photo_filter (pad='reflect', use_float64)\n"
                               "to_uint8/10/12/16: no | percentile\n"
                               "| percentile_ycbcr | gamma\n"
                               "bilateral, denoise — до и/или после (выкл)"),
         "filter_core": ("filter.py — ядро гомоморфной фильтрации "
-                        "(mpfr/mpc, 256 бит)",
+                        "(MPFR 256 бит / float64)",
                         "homomorphic_filter: apply(image, pad, window), "
                         "apply_info(...),\n"
                         "split(...) — карты E/R за один БПФ (ФВЧ = 1 − ФНЧ, "
@@ -68,19 +68,25 @@ LANGS = {
                         "as_float=True — выход без округления, mpfr-вход "
                         "не покидает MPFR до exp2;\n"
                         "MIN_VALUE = 1 поднимает неположительную яркость, "
-                        "обнуляется на выходе"),
-        "filtration": ("filtration.py — функции частотной области (mpfr)",
+                        "обнуляется на выходе;\n"
+                        "use_float64=True — быстрый тракт\n"
+                        "pad=None в float64 — любые размеры, "
+                        "в MPFR — предупреждение"),
+        "filtration": ("filtration.py — функции частотной области "
+                       "(MPFR и float64)",
                        "get_filter: lp/hp Баттерворт · Чебышёв-1 · "
                        "Гаусс · allpass "
                        "(ФВЧ = 1 − ФНЧ)\n"
                        "get_window: hann · tukey; частотная сетка D(u, v); "
                        "d0 = None → min(n, m)/4\n"
+                       "use_float64=True — векторная float64-версия "
+                       "(numpy)\n"
                        "filter вызывает get_filter/get_window; "
                        "color_filter, photo, "
                        "processing берут имена и параметры по умолчанию"),
         "libs": ("Внешние библиотеки",
-                 "numpy — матрицы на входе и выходе (image, filter, "
-                 "color_filter, photo, processing) · gmpy2 (mpfr/mpc) — "
+                 "numpy — матрицы на входе и выходе и БПФ np.fft "
+                 "(float64-тракт); gmpy2 (mpfr/mpc) — "
                  "арифметика (filter, filtration)\n"
                  "Pillow — чтение и запись фото (photo) · matplotlib — только "
                  "схемы docs/"),
@@ -91,7 +97,7 @@ LANGS = {
         "title": "IHF — software architecture for "
                  "homomorphic image filtering",
         "tests": ("tests/test_all.py",
-                  "191 invariant tests;\nsynthetic_images.py —\n"
+                  "215 invariant tests;\nsynthetic_images.py —\n"
                   "scene generators"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
@@ -108,15 +114,15 @@ LANGS = {
                               "E and R types set"),
         "color_filter": ("color_filter.py", "color_homomorphic_filter\n"
                          "(n, m, 3): mode = rgb | ycbcr | rct\n"
-                         "ycbcr/rct: filter on luma only,\n"
-                         "gains must be scalars"),
+                         "use_float64 — all modes (ycbcr/rct — MPFR|float64)\n"
+                         "gains: rgb — per channel, ycbcr/rct — scalar"),
         "photo": ("photo.py", "read_gray/write_gray, read_rgb/write_rgb\n"
-                              "photo_filter\n"
+                              "photo_filter (pad='reflect', use_float64)\n"
                               "to_uint8/10/12/16: no | percentile\n"
                               "| percentile_ycbcr | gamma\n"
                               "bilateral, denoise — before/after (off)"),
         "filter_core": ("filter.py — homomorphic filtering core "
-                        "(mpfr/mpc, 256 bit)",
+                        "(MPFR 256 bit / float64)",
                         "homomorphic_filter: apply(image, pad, window), "
                         "apply_info(...),\n"
                         "split(...) — E/R maps in one FFT (HPF = 1 − LPF, "
@@ -132,20 +138,24 @@ LANGS = {
                         "as_float=True — output without rounding, mpfr input "
                         "stays in MPFR up to exp2;\n"
                         "MIN_VALUE = 1 lifts non-positive brightness, "
-                        "zeroed at output"),
-        "filtration": ("filtration.py — frequency-domain functions (mpfr)",
+                        "zeroed at output;\n"
+                        "use_float64=True — fast path\n"
+                        "pad=None in float64 — any size, in MPFR — warning"),
+        "filtration": ("filtration.py — frequency-domain functions "
+                       "(MPFR and float64)",
                        "get_filter: lp/hp Butterworth · Chebyshev-1 · "
                        "Gaussian · allpass "
                        "(HPF = 1 − LPF)\n"
                        "get_window: hann · tukey; frequency grid D(u, v); "
                        "d0 = None → min(n, m)/4\n"
+                       "use_float64=True — vectorised float64 version "
+                       "(numpy)\n"
                        "filter calls get_filter/get_window; "
                        "color_filter, photo, "
                        "processing pick names and defaults"),
         "libs": ("External libraries",
-                 "numpy — input/output matrices (image, filter, color_filter, "
-                 "photo, processing) · gmpy2 (mpfr/mpc) — "
-                 "arithmetic (filter, filtration)\n"
+                 "numpy — input/output matrices and np.fft (float64 path); "
+                 "gmpy2 (mpfr/mpc) — arithmetic (filter, filtration)\n"
                  "Pillow — photo read/write (photo) · matplotlib — "
                  "docs/ schemes only"),
         "legend": "Arrow — dependency: from a module to the one that calls "

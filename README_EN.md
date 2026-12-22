@@ -36,7 +36,7 @@ The run and test commands below assume an activated environment
 ## Running
 
 ```bash
-python -m pytest tests -q         # 191 tests
+python -m pytest tests -q         # 215 tests
 python examples/bw_image.py       # Grayscale photo
 python examples/color_image_ycbcr.py # Color photo (YCbCr)
 python examples/color_image.py    # Color photo (RGB)
@@ -72,8 +72,8 @@ Three processing modes (`mode`):
 | Mode | What is filtered | Notes |
 |---|---|---|
 | `"rgb"` (default) | each channel R, G, B independently | only way to change **color temperature** (per-channel gains) |
-| `"ycbcr"` | luma `Y` only (ITU-R BT.601) | `Cb/Cr` preserved **exactly**; in MPFR; stretch by luma `output="percentile_ycbcr"` |
-| `"rct"` | `Y''` only (ISO/IEC 21122) | **fully reversible** (round-trip 0 LSB); luma weights (0.25/0.50/0.25) differ from BT.601 |
+| `"ycbcr"` | luma `Y` only (ITU-R BT.601) | `Cb/Cr` preserved **exactly**; MPFR or float64 (`use_float64=True`); stretch by luma `output="percentile_ycbcr"` |
+| `"rct"` | `Y''` only (ISO/IEC 21122) | **fully reversible** (round-trip 0 LSB); luma weights (0.25/0.50/0.25) differ from BT.601; MPFR or float64 (`use_float64=True`) |
 
 #### Per-channel RGB
 
@@ -103,7 +103,9 @@ f.apply(photo)                   # None — auto from 128×128 px per channel
 
 Results are **bit-identical**. By default the output uses the fast path
 (`exp2` in float64 with an exact mpfr fallback); `use_mpfr=True` keeps the
-whole channel pipeline in MPFR — the same path as in `"ycbcr"`/`"rct"`.
+whole channel pipeline in MPFR — the same path as in `"ycbcr"`/`"rct"`
+with `use_float64=False`.
+For a fast float64 pipeline of the whole filter see `use_float64=True` below.
 
 ### White balance (`processing.py`)
 
@@ -334,6 +336,37 @@ Details: cutoff frequency `d0`, order `order`, Chebyshev passband ripple
 `ripple_db`, padding methods (`pad="zero"|"reflect"`), windows (`hann`/`tukey`) —
 see `homomorphic.filtration`; MIN_VALUE and the compensation of non-positive
 pixels — see `homomorphic.filter`.
+
+### Fast float64 pipeline (`use_float64=True`)
+
+By default the whole pipeline runs in MPFR 256-bit. For previews, large
+frames and parameter search there is `use_float64=True`:
+
+```python
+f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0, use_float64=True)
+out = f.apply(photo)            # numpy FFT, log2/exp2 in float64
+```
+
+- `pad=None` is supported only with `use_float64=True`;
+- supported in `homomorphic_filter`, `photo_filter`,
+  `color_homomorphic_filter` (all modes: `"rgb"`, `"ycbcr"`, `"rct"`),
+  `shift_temperature`, `white_balance`, `make_E`;
+- in `"ycbcr"`/`"rct"` with `use_float64=True` the color conversion also
+  runs in float64 (the result matches the MPFR path);
+- `use_float64=True` accepts only numpy input (not an mpfr matrix) and is
+  incompatible with `use_mpfr=True` in `color_homomorphic_filter.apply`;
+- float64 (~1e-15) is enough for 8- or 12-bit output.
+
+**Padding (`pad`):**
+
+| Where | Default | `pad=None` in MPFR |
+|---|---|---|
+| `homomorphic_filter`, `color_homomorphic_filter` | `None` | non-power-of-two size — direct O(n²) DFT and `UserWarning` |
+| `photo_filter`, `make_E`, `shift_temperature`, `white_balance` | `"reflect"` | — |
+| any filter with `use_float64=True` | — | fast for any size, no warning |
+
+`pad="zero"` in the log domain means brightness 1 (`MIN_VALUE`), not black;
+use `pad="reflect"` for illumination replacement (`make_E`).
 
 ## Matrix Types
 - `E` (illumination): `const`, `sawtooth`, `triangular`, `exponential`, `slow_changes`

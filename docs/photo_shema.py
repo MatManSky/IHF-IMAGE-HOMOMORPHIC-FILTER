@@ -39,21 +39,21 @@ LANGS = {
         "bw": [
             "pic1.png\nфото на входе\n(PNG / JPEG)",
             "read_gray (bits=8)\nчтение в float64,\nзначения ≥ 1",
-            "photo_filter.apply\nфильтр mpfr 256 бит,\nвыход int64, >255",
+            "photo_filter.apply\nфильтр,\nвыход int64, >255",
             "to_uint8\nперевод в 0..255,\nпо перцентили 0.5/99.5",
             "write_gray (bits)\nзапись PNG/JPEG,\n10/12/16 → uint16",
         ],
         "color": [
             "pic3_small.png\nфото на входе\n(PNG / JPEG)",
             "read_rgb\nRGB или RGBA:\nfloat64 (n, m, 3/4)",
-            "цветной фильтр\nпоканальный mpfr,\nусиления по (R, G, B)",
+            "цветной фильтр\nпоканальный фильтр,\nусиления по (R, G, B)",
             "to_uint8\nрастяжка по RGB,\nальфа без изменений",
             "write_rgb\n8 бит, RGB или\nRGBA (n, m, 4)",
         ],
         "ycbcr": [
             "pic3_small.png\nфото на входе\n(PNG / JPEG)",
             "read_rgb\nRGB или RGBA:\nfloat64 (n, m, 3/4)",
-            "BT.601 в mpfr,\nфильтр только Y,\nCb/Cr без изменений",
+            "BT.601 в MPFR|float64,\nфильтр только Y,\nCb/Cr без изменений",
             "to_uint8\npercentile_ycbcr:\nрастяжка только по Y",
             "write_rgb\n8 бит, RGB или\nRGBA (n, m, 4)",
         ],
@@ -67,21 +67,21 @@ LANGS = {
         "bw": [
             "pic1.png\ninput photo\n(PNG / JPEG)",
             "read_gray (bits=8)\nread into float64,\nvalues ≥ 1",
-            "photo_filter.apply\n256-bit mpfr filter,\noutput int64, >255",
+            "photo_filter.apply\nfilter,\noutput int64, >255",
             "to_uint8\nconvert to 0..255,\nby percentile 0.5/99.5",
             "write_gray (bits)\nwrite PNG/JPEG,\n10/12/16 → uint16",
         ],
         "color": [
             "pic3_small.png\ninput photo\n(PNG / JPEG)",
             "read_rgb\nRGB or RGBA:\nfloat64 (n, m, 3/4)",
-            "color filter\nper-channel mpfr,\ngains per (R, G, B)",
+            "color filter\nper-channel filter,\ngains per (R, G, B)",
             "to_uint8\nstretch on RGB,\nalpha untouched",
             "write_rgb\n8-bit, RGB or\nRGBA (n, m, 4)",
         ],
         "ycbcr": [
             "pic3_small.png\ninput photo\n(PNG / JPEG)",
             "read_rgb\nRGB or RGBA:\nfloat64 (n, m, 3/4)",
-            "BT.601 conversion\nin mpfr, filter Y,\nCb/Cr untouched",
+            "BT.601 conversion\nin MPFR|float64, filter Y,\nCb/Cr untouched",
             "to_uint8\npercentile_ycbcr:\nstretch on Y only",
             "write_rgb\n8-bit, RGB or\nRGBA (n, m, 4)",
         ],
@@ -148,13 +148,21 @@ def check_api() -> None:
             place = text.split('"')[1]
             assert place in photo.DENOISE_PLACES, (lang, place)
 
+    # Быстрый float64-тракт: флаг use_float64 во всех точках входа
+    for fn in (hm_filter.homomorphic_filter.__init__,
+               photo.photo_filter.__init__,
+               color_filter.color_homomorphic_filter.__init__,
+               processing.make_E, processing.shift_temperature,
+               filtration.get_filter, filtration.get_window):
+        assert "use_float64" in sig(fn).parameters, fn
+
     # ycbcr-режим: параметр mode + отдельная растяжка по яркости
     assert "mode" in sig(
         color_filter.color_homomorphic_filter.__init__).parameters
     assert "ycbcr" in color_filter._COLOR_MODES
     assert "percentile_ycbcr" in photo._output_types
 
-    # Цвет — только 8 бит: 10/12/16-битный вывод write_rgb отклоняет
+    # write_rgb при bits=8 отклоняет не-uint8
     bad = Path(tempfile.gettempdir()) / "hm_bad_dtype.png"
     try:
         photo.write_rgb(bad, np.zeros((2, 2, 3), dtype=np.int64))

@@ -41,7 +41,7 @@ pip install -r requirements.txt
 Запуск:
 
 ```bash
-python -m pytest tests -q           # 191 тестов
+python -m pytest tests -q           # 215 тестов
 python examples/bw_image.py         # Фотография в оттенках серого
 python examples/color_image_ycbcr.py # цветная фотография (по яркости)
 python examples/color_image.py      # цветная фотография (по цвету)
@@ -80,8 +80,8 @@ write_gray("out.png", f.to_uint8(f.apply(photo)))
 | Режим | Что фильтруется | Особенности |
 |---|---|---|
 | `"rgb"` (по умолчанию) | каждый канал R, G, B независимо | единственный способ менять **цветовую температуру** (усиления по каналам) |
-| `"ycbcr"` | только яркость `Y` (ITU-R BT.601) | `Cb/Cr` сохраняется **точно**; в MPFR; растяжка по яркости `output="percentile_ycbcr"` |
-| `"rct"` | только псевдояркость `Y''` (ISO/IEC 21122) | **полностью обратим** (round-trip 0 LSB); веса яркости (0.25/0.50/0.25) отличаются от BT.601 |
+| `"ycbcr"` | только яркость `Y` (ITU-R BT.601) | `Cb/Cr` сохраняется **точно**; MPFR или float64 (`use_float64=True`); растяжка по яркости `output="percentile_ycbcr"` |
+| `"rct"` | только псевдояркость `Y''` (ISO/IEC 21122) | **полностью обратим** (round-trip 0 LSB); веса яркости (0.25/0.50/0.25) отличаются от BT.601; MPFR или float64 (`use_float64=True`) |
 
 #### Поканальный RGB
 
@@ -114,7 +114,9 @@ f.apply(photo)                   # None — автоматически от 128�
 
 Результаты **побитово совпадают**. По умолчанию выход считается быстрым
 путём (`exp2` в float64 с точным mpfr fallback); `use_mpfr=True` держит
-весь тракт канала в MPFR — тот же путь, что в `"ycbcr"`/`"rct"`.
+весь тракт канала в MPFR — тот же путь, что в `"ycbcr"`/`"rct"` при
+`use_float64=False`.
+Для быстрого тракта всего фильтра в float64 см. `use_float64=True` ниже.
 
 ### Баланс белого (`processing.py`)
 
@@ -352,6 +354,36 @@ homomorphic_filter("lp_gaussian", "hp_gaussian", 0.5, 2.0).apply_info(i)
 `ripple_db`, методы дополнения (`pad="zero"|"reflect"`), окна (`hann`/`tukey`) —
 в `homomorphic.filtration`; MIN_VALUE и компенсация неположительных пикселов —
 в `homomorphic.filter`.
+
+### Быстрый тракт float64 (`use_float64=True`)
+
+По умолчанию весь тракт считается в MPFR 256 бит. Для более быстрых
+расчётов можно применять `use_float64=True`:
+
+```python
+f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0, use_float64=True)
+out = f.apply(photo)            # БПФ numpy, log2/exp2 в float64
+```
+
+- `pad=None` поддерживается только при `use_float64=True`;
+- поддержано в `homomorphic_filter`, `photo_filter`,
+  `color_homomorphic_filter` (все режимы: `"rgb"`, `"ycbcr"`, `"rct"`),
+  `shift_temperature`, `white_balance`, `make_E`;
+- в `"ycbcr"`/`"rct"` при `use_float64=True` преобразование цвета тоже
+  считается в float64 (результат совпадает с MPFR-трактом);
+- `use_float64=True` принимает только numpy-вход (не mpfr-матрицу) и
+  несовместим с `use_mpfr=True` в `color_homomorphic_filter.apply`;
+
+**Дополнение (`pad`):**
+
+| Где | По умолчанию | `pad=None` в MPFR |
+|---|---|---|
+| `homomorphic_filter`, `color_homomorphic_filter` | `None` | на не-степени двойки — прямое ДПФ O(n²) и `UserWarning` |
+| `photo_filter`, `make_E`, `shift_temperature`, `white_balance` | `"reflect"` | — |
+| любой фильтр с `use_float64=True` | — | быстро для любых размеров, без предупреждения |
+
+`pad="zero"` в лог-области — это яркость 1 (`MIN_VALUE`), а не чёрный;
+для замены освещения (`make_E`) используйте `pad="reflect"`.
 
 ## Типы матриц
 
