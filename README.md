@@ -37,7 +37,7 @@ pip install -r requirements.txt
 
 ```bash
 pip install -e ".[test]"            # pytest и flake8 для запуска тестов
-python -m pytest tests -q           # 270 тестов
+python -m pytest tests -q           # 272 теста
 python tests/test_all.py            # то же без pytest
 python examples/bw_image.py         # Фотография в оттенках серого
 python examples/color_image_ycbcr.py # цветная фотография (по яркости)
@@ -475,6 +475,11 @@ out = f.apply(photo)            # БПФ numpy, log2/exp2 в float64
 `pad="zero"` в лог-области — это яркость 1 (`MIN_VALUE`), а не чёрный;
 для замены освещения (`make_E`) используйте `pad="reflect"`.
 
+`pad="reflect"` дополняет кадр зеркалом с повтором края до ближайшей
+степени двойки `N ≥ n` (и по строкам, и по столбцам). Если `n` уже
+степень двойки, дополнения не будет (`N = n`). При `N < 2n` зеркальное
+дополнение обрывается, и на стыке `N−1 → 0` остаётся скачок яркости.
+
 ## Типы матриц
 
 - **E** (освещённость): `const`, `sawtooth`, `triangular`,
@@ -516,7 +521,7 @@ out = f.apply(photo)            # БПФ numpy, log2/exp2 в float64
 
 ```bash
 pip install -e ".[test]"            # pytest и flake8 (extras "test")
-python -m pytest tests/ -q          # 270 тестов
+python -m pytest tests/ -q          # 272 теста
 python tests/test_all.py            # то же без pytest (только stdlib)
 ```
 

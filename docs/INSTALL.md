@@ -49,7 +49,8 @@ pip install -e ".[test,docs]"       # всё сразу
 ```
 
 После этого `import homomorphic` работает из любого каталога, а версия доступна
-как `homomorphic.__version__`.
+как `homomorphic.__version__` или командой `homomorphic --version`
+(то же самое: `python -m homomorphic --version`).
 
 ### Системные зависимости
 
@@ -87,7 +88,7 @@ brew install gmp mpfr libmpc
 `python`, и `python3`). Без активации на Linux/macOS используйте `python3`.
 
 ```bash
-python -m pytest tests -q           # 270 тестов
+python -m pytest tests -q           # 272 теста
 python examples/bw_image.py         # Фотография в оттенках серого
 python examples/color_image.py      # Цветная фотография
 python examples/color_change_lum.py # Освещение -> нейтральный белый свет
@@ -106,7 +107,7 @@ pip install -e ".[test]"            # pytest и flake8
 После этого (или с `python -m pytest`) тесты запускаются так:
 
 ```bash
-python -m pytest tests/ -q          # 270 тестов
+python -m pytest tests/ -q          # 272 теста
 python tests/test_all.py            # то же без pytest
 ```
 
@@ -161,7 +162,8 @@ pip install -e ".[test,docs]"       # everything
 ```
 
 After that `import homomorphic` works from any directory, and the version is
-available as `homomorphic.__version__`.
+available as `homomorphic.__version__` or via `homomorphic --version`
+(same as `python -m homomorphic --version`).
 
 ### System dependencies
 
@@ -200,7 +202,7 @@ provides both `python` and `python3`). Without activation, use `python3`
 on Linux/macOS.
 
 ```bash
-python -m pytest tests -q           # 270 tests
+python -m pytest tests -q           # 272 tests
 python examples/bw_image.py         # Grayscale photo
 python examples/color_image.py      # Color photo
 python examples/color_change_lum.py # Illumination -> neutral white light
@@ -219,7 +221,7 @@ pip install -e ".[test]"            # pytest and flake8
 Then run the tests (or use `python -m pytest`):
 
 ```bash
-python -m pytest tests/ -q          # 270 tests
+python -m pytest tests/ -q          # 272 tests
 python tests/test_all.py            # same without pytest
 ```
 

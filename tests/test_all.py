@@ -64,7 +64,7 @@ import homomorphic.processing as processing
 from homomorphic.filter import (
     homomorphic_filter, MIN_VALUE, _EPS, _WINDOW_FLOOR,
     _fft_1d, _dft_1d, _fft_2d, _twiddle_table,
-    _roots_of_unity, _bitrev_swaps,
+    _roots_of_unity, _bitrev_swaps, _pad_to_power_of_two,
     _dct_1d, _dct_1d_direct, _dct_2d, _dct_matrix)
 from homomorphic.color_filter import color_homomorphic_filter
 from homomorphic.image import R_MIN
@@ -3534,6 +3534,30 @@ def test_float64_pad_none_no_warning():
         f"лишние предупреждения: {[str(w.message) for w in caught]}"
 
 
+def test_reflect_pad_uses_next_power_of_two():
+    """reflect дополняет до ближайшей степени двойки, а не до 2n."""
+    n = 128
+    src = np.tile(np.arange(n, dtype=np.float64), (n, 1))
+    # 128 — уже степень двойки: дополнения нет (N = n)
+    assert _pad_to_power_of_two(src, "reflect").shape == (n, n)
+    # 100 → 128: зеркало с повтором края обрывается на N = 128
+    small = np.add.outer(np.arange(100, dtype=np.float64) * 1000,
+                         np.arange(100, dtype=np.float64))
+    padded = _pad_to_power_of_two(small, "reflect")
+    assert padded.shape == (128, 128)
+    assert padded[0, 100] == 99.0 and padded[0, 127] == 72.0
+    assert padded[100, 0] == 99000.0 and padded[127, 0] == 72000.0
+    # apply/split с reflect на степени двойки работают циклически
+    f = _filter(0.75, 2.0, d0=16.0, use_float64=True)
+    out = f.apply(src, pad="reflect")
+    assert out.shape == src.shape and out.dtype == np.int64
+    assert np.array_equal(out, f.apply(src, pad=None))
+    e_map, r_map = f.split(src, pad="reflect")
+    assert e_map.shape == src.shape and r_map.shape == src.shape
+    # и на не-степени двойки (100×100 → 128×128 → кроп)
+    assert f.apply(small, pad="reflect").shape == small.shape
+
+
 def test_float64_rejects_mpfr_input():
     """float64-тракт не принимает mpfr-матрицу."""
     mat = [[mpfr(1), mpfr(2)], [mpfr(3), mpfr(4)]]
@@ -4459,6 +4483,45 @@ def test_transform_default_is_fft():
     assert homomorphic_filter()._transform == "fft"
     assert photo_mod.photo_filter()._filter._transform == "fft"
     assert color_homomorphic_filter()._transform == "fft"
+
+
+def test_examples_smoke():
+    """Примеры examples/*.py запускаются на уменьшенных входах."""
+    import importlib.util
+    from pathlib import Path
+
+    examples = Path(_ROOT) / "examples"
+    if not examples.is_dir():
+        return  # в sdist examples нет
+    cases = (
+        ("bw_image.py", "pic1.png", "pic1_processed.png"),
+        ("color_image.py", "pic3_small.png", "pic3_small_cold.png"),
+        ("color_image_ycbcr.py", "pic3_small.png",
+         "pic3_small_ycbcr.png"),
+        ("color_change_lum.py", "pic4.jpg", "pic4_neutral.png"),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        for name in ("pic1.png", "pic3_small.png", "pic4.jpg"):
+            with Image.open(examples / name) as im:
+                small = im.resize((48, 48), Image.Resampling.LANCZOS)
+                if name.endswith(".jpg"):
+                    small.save(tmp / name, quality=90)
+                else:
+                    small.save(tmp / name)
+        for i, (script, src_name, dst_name) in enumerate(cases):
+            spec = importlib.util.spec_from_file_location(
+                f"_example_{i}", examples / script)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mod.SRC_PATH = tmp / src_name
+            mod.DST_PATH = tmp / dst_name
+            with redirect_stdout(io.StringIO()):
+                mod.main()
+            dst = tmp / dst_name
+            assert dst.exists() and dst.stat().st_size > 0, script
+            with Image.open(dst) as out:
+                assert out.size == (48, 48), (script, out.size)
 
 
 # Запуск без pytest

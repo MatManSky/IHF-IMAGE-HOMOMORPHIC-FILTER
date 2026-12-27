@@ -32,7 +32,7 @@ The run and test commands below assume an activated environment
 
 ```bash
 pip install -e ".[test]"          # pytest and flake8 for running tests
-python -m pytest tests -q         # 270 tests
+python -m pytest tests -q         # 272 tests
 python tests/test_all.py          # same without pytest (stdlib only)
 python examples/bw_image.py       # Grayscale photo
 python examples/color_image_ycbcr.py # Color photo (YCbCr)
@@ -461,6 +461,12 @@ out = f.apply(photo)            # numpy FFT, log2/exp2 in float64
 `pad="zero"` in the log domain means brightness 1 (`MIN_VALUE`), not black;
 use `pad="reflect"` for illumination replacement (`make_E`).
 
+`pad="reflect"` pads the frame with a mirror with edge repetition up to
+the nearest power of two `N ≥ n` (both rows and columns). If `n` is
+already a power of two, no padding is applied (`N = n`), and the FFT is
+cyclic over the frame. When `N < 2n`, the mirror is truncated, and a
+brightness jump remains at the seam `N−1 → 0`.
+
 ## Matrix Types
 - `E` (illumination): `const`, `sawtooth`, `triangular`, `exponential`, `slow_changes`
 - `R` (reflectance): `chess`, `const`, `random`, `black_square`, `white_square`, `snowman`, `cat`
@@ -498,7 +504,7 @@ in `color_image_ycbcr.py` it is on.
 
 ```bash
 pip install -e ".[test]"            # pytest and flake8 (extras "test")
-python -m pytest tests/ -q          # 270 tests
+python -m pytest tests/ -q          # 272 tests
 python tests/test_all.py            # same without pytest (stdlib only)
 ```
 
