@@ -8,14 +8,14 @@
         При чтении применяется EXIF orientation (CIPA DC-008, тег 274):
         фотоаппараты хранят кадр повёрнутым, а ориентацию пишут в метаданные.
     2. возвращает пикселы как есть, включая нули: обработку
-       неположительных яростей (подъём до MIN_VALUE перед log2 и
+       неположительных яркостей (подъём до MIN_VALUE перед log2 и
        обнуление на выходе) выполняет сам гомоморфный фильтр;
     3. exp2 после усиления ВЧ даёт значения далеко за 255, а в файл нужен
        фиксированный диапазон — to_uint8, to_uint10, to_uint12, to_uint16
        переводят значения в 0..2^bits-1 способом _output_types (по умолчанию
        линейная растяжка; есть точный sRGB-перенос IEC 61966-2-1);
-    4. по желанию убирает шум готового кадра — denoise (билатерный фильтр),
-       выключен по умолчанию;
+    4. по желанию убирает шум готового кадра — denoise (билатерный фильтр
+       или адаптивный медианный фильтр), выключен по умолчанию;
     5. метод process() объединяет всю обработку (вход → apply → to_uintN)
        с гибким размещением denoise: off/before/after/before_and_after,
        чтобы можно было сравнивать влияние фильтра до и после
@@ -40,7 +40,10 @@
     Images // Proc. IEEE Intl. Conf. on Computer Vision. 1998.
     P. 839–846;
  6. Muratbekova M. et al. Color Models in Image Processing: A Review
-    and Experimental Comparison. arXiv:2510.00584, 2025.
+    and Experimental Comparison. arXiv:2510.00584, 2025;
+ 7. Hwang H., Haddad R.A. Adaptive Median Filters: New Algorithms and
+    Results // IEEE Transactions on Image Processing. 1995. Vol. 4,
+    No. 4. P. 499–502. DOI: 10.1109/83.370679.
 """
 
 import inspect
@@ -52,7 +55,6 @@ from PIL import Image, ImageOps
 
 from . import filtration
 from .color_filter import (CHANNELS, rgb_to_ycbcr, ycbcr_to_rgb)
-# CHANNELS = 3
 from .filter import homomorphic_filter
 
 
@@ -92,7 +94,7 @@ def read_gray(path, bits: int = BITS_DEFAULT) -> np.ndarray:
         # иначе фильтр обработает повёрнутый кадр и сохранит без тега.
         container = picture.format
         picture = ImageOps.exif_transpose(picture)
-        if picture.mode == "I;16":
+        if picture.mode in ("I;16", "I;16B", "I;16L"):
             values = np.asarray(picture, dtype=np.uint16)
             if container == "PNG" and bits < 16:
                 values = values >> (16 - bits)
@@ -548,16 +550,59 @@ def _to_uint(values: np.ndarray, bits: int, output: str,
     return result
 
 
-# Шумоподавление: билатерный фильтр
+# Шумоподавление: билатерный фильтр или адаптивный медианный
 
 DENOISE_DEFAULT = False  # выключено
 DENOISE_RADIUS = 2          # окно (2*radius + 1)^2 = 5x5
 DENOISE_SIGMA_SPACE = 1.0   # спад веса с расстоянием, пиксели
 DENOISE_SIGMA_RANGE = 15.0  # спад веса с разностью яркости, отсчёты шкалы
 
-# Допустимые позиции билатерального фильтра
+# Адаптивный медианный фильтр: максимальный полуразмер окна (S_max = 7)
+AMF_RADIUS_DEFAULT = 3
+
+# Методы шумоподавления, их параметры и допустимые позиции.
+# Методы можно комбинировать через "+" (порядок важен) или кортежем.
+DENOISE_METHODS = ("bilateral", "adaptive_median")
+DENOISE_METHOD_DEFAULT = "bilateral"
+DENOISE_METHOD_PARAMS = {
+    "bilateral": ("radius", "sigma_space", "sigma_range"),
+    "adaptive_median": ("max_radius",),
+}
 DENOISE_PLACES = ("off", "before", "after", "before_and_after")
 DENOISE_PLACE_DEFAULT = "after"
+
+
+def normalize_denoise_methods(method) -> tuple:
+    """
+    Нормализовать метод(ы) шумоподавления в кортеж.
+
+    method: "bilateral", "adaptive_median", "bilateral+adaptive_median"
+            (строка через "+") или последовательность имён методов;
+            порядок сохраняется, повторы убираются.
+
+    Исключения:
+        ValueError: если имя метода неизвестно или список пуст
+    """
+    if isinstance(method, str):
+        parts = [part.strip() for part in method.split("+")]
+    else:
+        try:
+            parts = [str(part).strip() for part in method]
+        except TypeError:
+            raise ValueError(
+                f"Неизвестный метод шумоподавления: {method!r}. "
+                f"Доступные: {DENOISE_METHODS} (можно через '+')."
+            )
+    if not parts or any(part not in DENOISE_METHODS for part in parts):
+        raise ValueError(
+            f"Неизвестный метод шумоподавления: {method!r}. "
+            f"Доступные: {DENOISE_METHODS} (можно через '+')."
+        )
+    methods = []
+    for part in parts:
+        if part not in methods:
+            methods.append(part)
+    return tuple(methods)
 
 
 class photo_filter:
@@ -567,10 +612,11 @@ class photo_filter:
         f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30)
         write_gray("examples/pic1_processed.png", f.to_uint8(f.apply(photo)))
 
-    Шумоподавление встроено в обработку через process(): флаг denoise включает
-    билатерный фильтр, filter_place задаёт, где именно он стоит — до
-    гомоморфного фильтра (before), после него (after) или с обеих сторон
-    (before_and_after).
+    Шумоподавление встроено в обработку через process(): флаг denoise
+    включает выбранный метод или цепочку методов (denoise_method:
+    bilateral, adaptive_median или "bilateral+adaptive_median"),
+    filter_place задаёт, где именно она стоит — до гомоморфного фильтра
+    (before), после него (after) или с обеих сторон (before_and_after).
     """
 
     def __init__(
@@ -589,45 +635,68 @@ class photo_filter:
         denoise_sigma_space: float = DENOISE_SIGMA_SPACE,
         denoise_sigma_range: float = DENOISE_SIGMA_RANGE,
         use_float64: bool = False,
+        ripple: float = filtration.RIPPLE_DEFAULT,
+        denoise_method: str = DENOISE_METHOD_DEFAULT,
+        denoise_max_radius: int = AMF_RADIUS_DEFAULT,
+        transform: str = "fft",
     ):
         """
         Параметры шумоподавления:
-            denoise: master-переключатель билатерного фильтра
+            denoise: master-переключатель шумоподавления
             filter_place: "off" | "before" | "after" | "before_and_after";
                 имеет смысл только при denoise=True
+            denoise_method: "bilateral" | "adaptive_median" |
+                "bilateral+adaptive_median" (порядок применения — как в
+                строке; можно кортежем имён)
             denoise_radius / denoise_sigma_space / denoise_sigma_range:
                 параметры bilateral; sigma_range задан в отсчётах шкалы
                 8 бит и автоматически масштабируется для вывода другой
                 разрядности на выходе из обработки
+            denoise_max_radius: максимальный полуразмер окна AMF
+                (окна 3x3 ... (2*denoise_max_radius+1)^2)
             use_float64: True — быстрый float64-тракт фильтра
+            ripple: неравномерность Чебышёва в полосе, дБ
+            transform: "fft" (по умолчанию) — БПФ; "dct" — ДКП-II
         """
         if filter_place not in DENOISE_PLACES:
             raise ValueError(
                 f"Неизвестная позиция шумоподавления: '{filter_place}'. "
                 f"Доступные: {DENOISE_PLACES}."
             )
+        methods = normalize_denoise_methods(denoise_method)
         self._filter = homomorphic_filter(
             lf_filter, hf_filter, lf_gain, hf_gain, d0, order,
-            use_float64=use_float64,
+            ripple=ripple, use_float64=use_float64, transform=transform,
         )
         self._pad = pad
         self._window = window
         self._denoise = bool(denoise)
         self._filter_place = filter_place
-        self._denoise_params = {
-            "radius": denoise_radius,
-            "sigma_space": denoise_sigma_space,
-            "sigma_range": denoise_sigma_range,
-        }
+        self._denoise_methods = methods
+        self._denoise_method = "+".join(methods)
+        self._denoise_params = {}
+        if "bilateral" in methods:
+            self._denoise_params.update(
+                radius=denoise_radius,
+                sigma_space=denoise_sigma_space,
+                sigma_range=denoise_sigma_range,
+            )
+        if "adaptive_median" in methods:
+            self._denoise_params["max_radius"] = denoise_max_radius
 
     @property
     def filter_place(self) -> str:
-        # Куда встроен билатерный фильтр (только при denoise=True)
+        # Куда встроен denoise (только при denoise=True)
         return self._filter_place
 
     @property
     def denoise(self) -> bool:
         return self._denoise
+
+    @property
+    def denoise_method(self) -> str:
+        # Метод(ы) шумоподавления: bilateral, adaptive_median или через "+"
+        return self._denoise_method
 
     def _stage_active(self, stage: str, on: bool = None,
                       place: str = None) -> bool:
@@ -680,17 +749,18 @@ class photo_filter:
         source = np.asarray(image, dtype=np.float64)
 
         if self._stage_active("before", on, place):
-            source = bilateral(source, **self._denoise_params)
+            source = _apply_denoise(source, self._denoise_methods,
+                                    self._denoise_params)
 
         filtered = self.apply(source)
         result = _to_uint(filtered, bits, output, **params)
 
         if self._stage_active("after", on, place):
             kwargs = dict(self._denoise_params)
-            if bits != 8:
+            if "bilateral" in self._denoise_methods and bits != 8:
                 # sigma_range откалиброван на шкалу 8 бит
                 kwargs["sigma_range"] *= MAX_UINT[bits] / MAX_UINT[8]
-            result = bilateral(result, **kwargs)
+            result = _apply_denoise(result, self._denoise_methods, kwargs)
         return result
 
     def apply(self, image: np.ndarray) -> np.ndarray:
@@ -837,8 +907,189 @@ def bilateral(
     return result.astype(source.dtype)
 
 
+def _adaptive_median_window(padded, margin, radius, row0, row1, width):
+    """
+    Минимум, максимум и медиана окна (2*radius+1)^2 для полосы строк.
+
+    padded — канал с зеркальным дополнением на margin пикселов,
+    row0..row1 — полоса строк исходного канала, width — число столбцов.
+    """
+    size = 2 * radius + 1
+    rows = row1 - row0
+    top = row0 + margin - radius
+    left = margin - radius
+    stack = np.empty((size * size, rows, width), dtype=np.float64)
+    k = 0
+    for dy in range(size):
+        base = top + dy
+        for dx in range(size):
+            stack[k] = padded[base:base + rows,
+                              left + dx:left + dx + width]
+            k += 1
+    zmin = stack.min(axis=0)
+    zmax = stack.max(axis=0)
+    mid = size * size // 2
+    flat = stack.reshape(size * size, rows * width)
+    zmed = np.partition(flat, mid, axis=0)[mid].reshape(rows, width)
+    return zmin, zmax, zmed
+
+
+def _adaptive_median_2d(data: np.ndarray, max_radius: int) -> np.ndarray:
+    # На первом радиусе активны почти все пиксели — окна берутся срезами
+    # полосами строк; на следующих радиусах активных пикселей обычно
+    # единицы, и окна собираются только для них.
+    n, m = data.shape
+    padded = np.pad(data, max_radius, mode="symmetric")
+    result = data.copy()
+    unresolved = np.ones((n, m), dtype=bool)
+    for radius in range(1, max_radius + 1):
+        if not unresolved.any():
+            break
+        if radius == 1:
+            # Полоса строк: стек 9 * rows * m занимает не больше ~32 МБ
+            row_bytes = 9 * m * 8
+            step = max(1, int(32_000_000 // max(1, row_bytes)))
+            for row0 in range(0, n, step):
+                row1 = min(n, row0 + step)
+                active = unresolved[row0:row1]
+                if not active.any():
+                    continue
+                zmin, zmax, zmed = _adaptive_median_window(
+                    padded, max_radius, radius, row0, row1, m)
+                z = data[row0:row1]
+                # Уровень A: медиана не на границе окна -> уровень B
+                stage_a = active & (zmin < zmed) & (zmed < zmax)
+                if not stage_a.any():
+                    continue
+                # Уровень B: z_xy внутри диапазона -> оставить, иначе медиана
+                in_range = (zmin < z) & (z < zmax)
+                replacement = np.where(in_range, z, zmed)
+                result[row0:row1] = np.where(stage_a, replacement,
+                                             result[row0:row1])
+                unresolved[row0:row1] = active & ~stage_a
+            continue
+        rows, cols = np.nonzero(unresolved)
+        size = 2 * radius + 1
+        mid = size * size // 2
+        block = max(1, 32_000_000 // (size * size * 8))
+        for start in range(0, rows.size, block):
+            r = rows[start:start + block]
+            c = cols[start:start + block]
+            windows = np.empty((size * size, r.size), dtype=np.float64)
+            idx = 0
+            for dy in range(-radius, radius + 1):
+                rr = r + max_radius + dy
+                for dx in range(-radius, radius + 1):
+                    windows[idx] = padded[rr, c + max_radius + dx]
+                    idx += 1
+            zmin = windows.min(axis=0)
+            zmax = windows.max(axis=0)
+            zmed = np.partition(windows, mid, axis=0)[mid]
+            z = data[r, c]
+            stage_a = (zmin < zmed) & (zmed < zmax)
+            in_range = (zmin < z) & (z < zmax)
+            replacement = np.where(in_range, z, zmed)
+            result[r[stage_a], c[stage_a]] = replacement[stage_a]
+            unresolved[r[stage_a], c[stage_a]] = False
+    # Неразрешённые пиксели (уровень A не прошёл до S_max) остаются z_xy
+    return result
+
+
+def adaptive_median(
+    values: np.ndarray,
+    max_radius: int = AMF_RADIUS_DEFAULT,
+) -> np.ndarray:
+    """
+    Адаптивный медианный фильтр (AMF, Hwang & Haddad, 1995) для
+    импульсного шума «соль и перец».
+
+    Для каждого пикселя окно начинается с 3x3 и растёт до
+    (2*max_radius+1)^2, пока медиана не окажется строго внутри
+    диапазона окна (уровень A); затем пиксель вне этого диапазона
+    заменяется медианой (уровень B), а пиксель внутри — сохраняется.
+    Если на максимальном окне медиана так и лежит на границе (полностью
+    однородная область), пиксель остаётся без изменений.
+
+    Считается в float64: это последний шаг перед записью, целая шкала уже
+    выбрана, mpfr избыточна.
+
+    Параметры:
+        values: готовый кадр (n, m), (n, m, 3) или (n, m, 4) после to_uintN;
+                для RGBA альфа-канал не меняется
+        max_radius: максимальный полуразмер окна (>= 1); окна 3x3, 5x5, ...
+                    вплоть до (2*max_radius+1)^2
+        край кадра дополняется зеркально с повтором края (как pad="reflect")
+
+    Возвращает:
+        numpy.ndarray: кадр той же формы и dtype (целой dtype — с округлением
+                       к ближайшему и обрезкой диапазона)
+
+    Исключения:
+        ValueError: если форма не (n, m), (n, m, 3), (n, m, 4) или
+                    max_radius не целое >= 1
+
+    Цветной кадр фильтруется покомпонентно: медиана и порядок заданы
+    в каждом канале независимо.
+    """
+    if not isinstance(max_radius, (int, np.integer)) or max_radius < 1:
+        raise ValueError(
+            f"max_radius={max_radius}: ожидается целое число >= 1")
+
+    source = np.asarray(values)
+    if source.ndim == 3 and source.shape[2] == CHANNELS + 1:
+        rgb = adaptive_median(source[..., :CHANNELS],
+                              max_radius=max_radius)
+        return np.concatenate([rgb, source[..., CHANNELS:]], axis=2)
+    data = source.astype(np.float64)
+    if data.ndim == 2:
+        result = _adaptive_median_2d(data, max_radius)
+    elif data.ndim == 3 and data.shape[2] == CHANNELS:
+        result = np.stack(
+            [_adaptive_median_2d(data[:, :, k], max_radius)
+             for k in range(CHANNELS)], axis=2)
+    else:
+        raise ValueError(
+            f"Ожидается кадр формы (n, m) или (n, m, {CHANNELS}), "
+            f"получена форма {source.shape}"
+        )
+    if not np.issubdtype(source.dtype, np.integer):
+        return result
+    limit = np.iinfo(source.dtype)
+    result = np.clip(np.floor(result + 0.5), max(limit.min, 0), limit.max)
+    return result.astype(source.dtype)
+
+
+def _apply_denoise(values: np.ndarray, method,
+                   params: dict) -> np.ndarray:
+    """
+    Применить метод(ы) шумоподавления (без проверки enabled).
+
+    method: имя, строка через "+" или последовательность имён;
+            порядок применения сохраняется.
+    params: параметры методов (radius, sigma_space, sigma_range,
+            max_radius); чужие ключи — ValueError.
+    """
+    methods = normalize_denoise_methods(method)
+    allowed = {key for m in methods for key in DENOISE_METHOD_PARAMS[m]}
+    unknown = set(params) - allowed
+    if unknown:
+        raise ValueError(
+            f"Параметры {sorted(unknown)} не относятся к методам "
+            f"{methods}."
+        )
+    result = values
+    for m in methods:
+        sub = {key: params[key]
+               for key in DENOISE_METHOD_PARAMS[m] if key in params}
+        if m == "adaptive_median":
+            result = adaptive_median(result, **sub)
+        else:
+            result = bilateral(result, **sub)
+    return result
+
+
 def denoise(values: np.ndarray, enabled: bool = DENOISE_DEFAULT,
-            **params) -> np.ndarray:
+            method: str = DENOISE_METHOD_DEFAULT, **params) -> np.ndarray:
     """
     Шумоподавление; enabled=False — кадр возвращается как есть.
     Идёт ПОСЛЕ to_uint; sigma_range задан в отсчётах шкалы вывода
@@ -846,11 +1097,19 @@ def denoise(values: np.ndarray, enabled: bool = DENOISE_DEFAULT,
     Параметры:
         values: кадр после перевода в N бит
         enabled: по умолчанию DENOISE_DEFAULT = False
-        **params: radius, sigma_space, sigma_range — как у bilateral
+        method: "bilateral" (по умолчанию), "adaptive_median" или
+                "bilateral+adaptive_median" (порядок применения — как в
+                строке; можно кортежем имён)
+        **params: radius, sigma_space, sigma_range — как у bilateral;
+                  max_radius — как у adaptive_median
 
     Возвращает:
         numpy.ndarray: кадр той же формы и dtype
+
+    Исключения:
+        ValueError: если method неизвестен или параметры невалидны
     """
+    methods = normalize_denoise_methods(method)
     if not enabled:
         return values
-    return bilateral(values, **params)
+    return _apply_denoise(values, methods, params)

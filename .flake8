@@ -35,3 +35,4 @@ per-file-ignores =
     examples/bw_image.py:E402
     examples/color_image.py:E402
     examples/color_image_ycbcr.py:E402
+    examples/color_change_lum.py:E402

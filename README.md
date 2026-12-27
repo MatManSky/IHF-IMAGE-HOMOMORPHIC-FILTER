@@ -10,14 +10,9 @@
 
 **Версия:** `python -c "import homomorphic; print(homomorphic.__version__)"`
 
-**Установка:** `pip install homomorphic` — из PyPI; `pip install -e .` (подробнее — [INSTALL.md](INSTALL.md))
+**Установка:** `pip install homomorphic` — из PyPI; `pip install -e .` (подробнее — [docs/INSTALL.md](docs/INSTALL.md))
 
 **Базовая модель:** `I = E·R` → `log₂` → F → разделение спектра на НЧ и ВЧ → обработка частей → соединение → F^-1 → `exp₂` → округление.
-
-**Реализовано:** базовая модель, обработка в оттенках серого и цветных фотографий
-(поканально, по яркости BT.601 и обратимо по RCT), билатеральный
-шумоподавляющий фильтр до и/или после гомоморфного, баланс белого,
-вывод 8/10/12/16 бит, тесты и частично документация.
 
 ![Стадии гомоморфного фильтра](docs/homomorphic_schema.png)
 
@@ -36,16 +31,36 @@ pip install -r requirements.txt
 Команды запуска и тестов ниже предполагают активированное окружение
 (в котором `python` работает на всех ОС). Подробности и системные
 зависимости (`libgmp`, `libmpfr`, `libmpc`) — в
-[INSTALL.md](INSTALL.md).
+[docs/INSTALL.md](docs/INSTALL.md).
 
 Запуск:
 
 ```bash
-python -m pytest tests -q           # 215 тестов
+pip install -e ".[test]"            # pytest и flake8 для запуска тестов
+python -m pytest tests -q           # 270 тестов
+python tests/test_all.py            # то же без pytest
 python examples/bw_image.py         # Фотография в оттенках серого
 python examples/color_image_ycbcr.py # цветная фотография (по яркости)
 python examples/color_image.py      # цветная фотография (по цвету)
+python examples/color_change_lum.py # освещение -> нейтральный белый свет
 ```
+
+Если `pytest` не установлен (`No module named pytest`), выполните
+`pip install -e ".[test]"` (или `pip install pytest`) либо запустите
+`python tests/test_all.py` — тесты работают и без pytest.
+
+## Командная строка
+
+После `pip install -e .` доступна команда `homomorphic` (или без установки —
+`python -m homomorphic`):
+
+```bash
+homomorphic examples/pic1.png --use-float64                    # оттенки серого, float64
+homomorphic examples/pic3_small.png --mode ycbcr --use-float64 # цвет, только яркость Y
+```
+
+Полная инструкция по консоли: [docs/console.md](docs/console.md) (русский и
+английский в одном файле).
 
 ## Использование
 
@@ -166,12 +181,15 @@ out = make_E(photo, mode="pixel", x=452, y=484)
 
 # Нейтральный белый свет: эталон (маска яркости) -> white_level
 out = make_E(photo, mode="neutral", white_level=245.0)
+
+# То же в быстром float64-тракте и/или через ДКП
+out = make_E(photo, mode="neutral", use_float64=True, transform="dct")
 ```
 
 | Режим | `E_target` | Результат |
 |---|---|---|
 | `"pixel"` | `E[y, x]` по каналам | свет точки `(x, y)` на весь кадр |
-| `"neutral"` | `white_level / R_key` по эталону | бесцветный кадр: яркость в три канала |
+| `"neutral"` | цвет света — WB по эталону, уровень → `white_level` | белый свет: эталон нейтрален, цвет R сохраняется |
 
 Параметры: `mask` (ROI белого эталона; `None` — маска по перцентилю
 яркости `mask_percentile`, по умолчанию 60), `white_level` (по умолчанию
@@ -274,34 +292,64 @@ PNG не имеет 10/12-битного режима: значения клад
 передаточная функция IEC 61966-2-1 (линейный сегмент в тенях + степень
 2.4) вместо приближения «гамма 2.2».
 
-### Шумоподавление (билатеральный фильтр)
+### Шумоподавление (билатеральный фильтр и адаптивный медианный AMF)
 
-Используется билатеральный фильтр (Tomasi & Manduchi, 1998): вес соседа —
-произведение гаусса по расстоянию (`sigma_space`) и гаусса по разности
-яркостей (`sigma_range`). Считается в float64 — MPFR на этом шаге
-избыточен. По умолчанию **выключено** (`DENOISE_DEFAULT = False`).
+Доступны два метода (`denoise_method`):
+
+- `"bilateral"` (по умолчанию) — билатеральный фильтр (Tomasi & Manduchi,
+  1998): вес соседа — произведение гаусса по расстоянию (`sigma_space`) и
+  гаусса по разности яркостей (`sigma_range`). Хорошо подавляет гауссов шум
+  и сохраняет края;
+- `"adaptive_median"` — адаптивный медианный фильтр AMF (Hwang & Haddad,
+  1995) для импульсного шума «соль и перец»: окно начинается с 3×3 и растёт
+  до `(2·max_radius+1)²` (`max_radius` по умолчанию 3), пока медиана не
+  окажется строго внутри диапазона окна (уровень A); затем пиксель вне
+  диапазона заменяется медианой, а пиксель внутри сохраняется (уровень B).
+  На полностью однородной области с импульсами только одного типа медиана
+  лежит на границе окна, и классический AMF оставляет пиксель как есть.
+  Цветной кадр фильтруется покомпонентно, для RGBA альфа не меняется.
+
+Оба метода считаются в float64 — MPFR на этом шаге избыточен. По умолчанию
+шумоподавление **выключено** (`DENOISE_DEFAULT = False`).
+
+Методы можно включать **одновременно**: `denoise_method` принимает строку
+`"bilateral+adaptive_median"` (через `+`) или кортеж/список имён, например
+`("adaptive_median", "bilateral")`. Методы применяются по порядку (он влияет
+на результат), повторы убираются; параметры обоих методов передаются в
+одном вызове (`radius`, `sigma_space`, `sigma_range`, `max_radius`), а
+чужие для выбранного набора ключи дают `ValueError`. Комбинация работает
+на всех позициях (`before`, `after`, `before_and_after`) и в цветовых
+Y-режимах (`ycbcr`, `rct`).
 
 Подключить фильтр можно тремя способами.
 
 **1. Отдельной функцией после вывода** — обрабатывается готовый кадр:
 
 ```python
-from homomorphic.photo import photo_filter, denoise, read_gray, write_gray
+from homomorphic.photo import (photo_filter, denoise, adaptive_median,
+                               read_gray, write_gray)
 
 out = photo_filter.to_uint8(filtered)
-write_gray("out.png", denoise(out, True))                  # включено
+write_gray("out.png", denoise(out, True))                  # bilateral
 write_gray("out.png", denoise(out, True, radius=3, sigma_range=25.0))
+write_gray("out.png", denoise(out, True, method="adaptive_median",
+                              max_radius=3))
+write_gray("out.png", denoise(out, True,
+                              method="bilateral+adaptive_median",
+                              radius=3, sigma_range=25.0, max_radius=3))
+write_gray("out.png", adaptive_median(out, max_radius=3))  # напрямую
 ```
 
-**2. Через `process()` — с выбором позиции относительно гомоморфного
-фильтра:**
+**2. Через `process()` — с выбором метода и позиции относительно
+гомоморфного фильтра:**
 
 ```python
 from homomorphic.photo import photo_filter, read_gray, write_gray
 
 photo = read_gray("examples/pic1.png")
 f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0,
-                 denoise=True, filter_place="before")
+                 denoise=True, filter_place="before",
+                 denoise_method="adaptive_median", denoise_max_radius=3)
 write_gray("out.png", f.process(photo))                    # bits=8 по умолчанию
 write_gray("out12.png", f.process(photo, bits=12))         # sigma_range масштабируется
 ```
@@ -310,7 +358,7 @@ write_gray("out12.png", f.process(photo, bits=12))         # sigma_range мас�
 
 | Позиция | Что делает |
 |---|---|
-| `"off"` | билатеральный фильтр не применяется |
+| `"off"` | шумоподавление не применяется |
 | `"before"` | **до** гомоморфного фильтра, в шкале входа |
 | `"after"` (по умолчанию) | **после** вывода, в шкале `0..2^bits−1` |
 | `"before_and_after"` | с обеих сторон |
@@ -326,15 +374,16 @@ write_gray("out12.png", f.process(photo, bits=12))         # sigma_range мас�
 ```python
 f = color_homomorphic_filter(lf_gain=0.75, hf_gain=2.0, mode="ycbcr",
                              denoise=True, filter_place="before",
-                             denoise_radius=2, denoise_sigma_space=1.0,
-                             denoise_sigma_range=15.0)
+                             denoise_method="adaptive_median",
+                             denoise_max_radius=3)
 out = f.apply(photo)
 write_rgb("out.png", photo_filter.to_uint8(out, output="percentile_ycbcr"))
 ```
 
-**Параметры:** `radius` — полуразмер окна, кадр обрабатывается окном
-`(2·radius+1)²`; `sigma_space` — в пикселах; `sigma_range` — в отсчётах
-шкалы вывода (15 для 8 бит, ~3850 для 16).
+**Параметры:** у bilateral `radius` — полуразмер окна, кадр обрабатывается
+окном `(2·radius+1)²`; `sigma_space` — в пикселах; `sigma_range` — в
+отсчётах шкалы вывода (15 для 8 бит, ~3850 для 16). У adaptive_median
+`max_radius` — максимальный полуразмер окна (3 → окна 3×3, 5×5, 7×7).
 
 ### Отладка
 
@@ -351,9 +400,46 @@ homomorphic_filter("lp_gaussian", "hp_gaussian", 0.5, 2.0).apply_info(i)
 Пара ФНЧ/ФВЧ обязана быть согласованной: `HP = 1 − LP` одной семьи.
 
 Детали: частота среза `d0`, порядок `order`, неравномерность АЧХ Чебышёва
-`ripple_db`, методы дополнения (`pad="zero"|"reflect"`), окна (`hann`/`tukey`) —
+`ripple`, методы дополнения (`pad="zero"|"reflect"`), окна (`hann`/`tukey`) —
 в `homomorphic.filtration`; MIN_VALUE и компенсация неположительных пикселов —
 в `homomorphic.filter`.
+
+### Базис преобразования: БПФ и ДКП (`transform`)
+
+Все точки входа (`homomorphic_filter`, `photo_filter`,
+`color_homomorphic_filter`, `shift_temperature`, `white_balance`, `make_E`,
+CLI `--transform`) принимают параметр `transform`:
+
+- `transform="fft"` (по умолчанию) — БПФ, обратная совместимость;
+- `transform="dct"` — ортонормированное ДКП-II (прямое) и ДКП-III
+  (обратное, матрица `Cᵀ`), двумерно сепарабельно: строки, затем столбцы;
+  `C[k, j] = c[k]·cos(π·k·(2j+1)/(2N))`, `c[0] = sqrt(1/N)`,
+  `c[k>0] = sqrt(2/N)`, `CᵀC = CCᵀ = I` (Ahmed–Natarajan–Rao, 1974).
+
+В MPFR-тракте для длины-степени двойки ДКП считается схемой Махоула через
+БПФ длины `2N` (Makhoul, 1980) с косинусами и масштабами в 256-битной
+точности; для остальных длин — наивная матрица косинусов `O(N²)`.
+В `use_float64=True` схема Махоула идёт через `np.fft.fft` длины `2N` для
+любых размеров. Результаты float64 и MPFR совпадают.
+
+Частотная сетка ДКП: `du = u/2`, `dv = v/2`, `D = 0.5·sqrt(u² + v²)` —
+индекс ДКП-II соответствует половине бина БПФ. `d0` остаётся в бинах БПФ,
+поэтому `d0 = min(n, m)/4` даёт тот же физический срез, что и для БПФ.
+
+ДКП не является свёрткой: умножение ДКП-спектра на АЧХ — не линейная
+свёртка, поэтому результаты `fft` и `dct` не обязаны совпадать (сравнение
+базисов). `pad` для корректности ДКП не нужен: ДКП-II неявно продолжает
+кадр чётно-симметрично относительно полуцелой точки; `pad="reflect"`/
+`"zero"` доступны и дополняют кадр до степени двойки.
+
+```python
+from homomorphic.filter import homomorphic_filter
+
+f = homomorphic_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0,
+                       use_float64=True, transform="dct")
+out = f.apply(photo, pad="reflect")
+e_map, r_map = f.split(photo, pad="reflect")   # split наследует базис
+```
 
 ### Быстрый тракт float64 (`use_float64=True`)
 
@@ -373,12 +459,16 @@ out = f.apply(photo)            # БПФ numpy, log2/exp2 в float64
   считается в float64 (результат совпадает с MPFR-трактом);
 - `use_float64=True` принимает только numpy-вход (не mpfr-матрицу) и
   несовместим с `use_mpfr=True` в `color_homomorphic_filter.apply`;
+- `white_balance(uniform<1)` и `make_E` считают три канала параллельно
+  пулом процессов на больших кадрах (порог `1 500 000` пикселов для
+  float64, `16 384` для MPFR; при недоступности пула — последовательный
+  расчёт); результат побитово совпадает с последовательным расчётом;
 
 **Дополнение (`pad`):**
 
 | Где | По умолчанию | `pad=None` в MPFR |
 |---|---|---|
-| `homomorphic_filter`, `color_homomorphic_filter` | `None` | на не-степени двойки — прямое ДПФ O(n²) и `UserWarning` |
+| `homomorphic_filter`, `color_homomorphic_filter` | `None` | на не-степени двойки — прямое ДПФ (или наивное ДКП при `transform="dct"`) O(n²) и `UserWarning` |
 | `photo_filter`, `make_E`, `shift_temperature`, `white_balance` | `"reflect"` | — |
 | любой фильтр с `use_float64=True` | — | быстро для любых размеров, без предупреждения |
 
@@ -400,6 +490,7 @@ out = f.apply(photo)            # БПФ numpy, log2/exp2 в float64
 | `examples/bw_image.py` | `pic1.png` → `pic1_processed.png` | фото в оттенках серого, `lf_gain=0.75`, `hf_gain=2.0`, растяжка по умолчанию |
 | `examples/color_image.py` | `pic3_small.png` → `pic3_small_cold.png` | цвет, освещение холоднее: `lf_gain=(0.99, 1.0, 1.01)` |
 | `examples/color_image_ycbcr.py` | `pic3_small.png` → `pic3_small_ycbcr.png` | цвет, только яркость Y (BT.601), растяжка `percentile_ycbcr` |
+| `examples/color_change_lum.py` | `pic4.jpg` → `pic4_neutral.png` | замена освещения на нейтральный белый свет (`make_E(mode="neutral")`), `use_float64=True`, растяжка `percentile` |
 
 Схемы обработки (пунктирные врезки — опциональный denoise: до фильтра в
 шкале входа или после вывода в шкале `0..2^bits−1`):
@@ -413,24 +504,34 @@ out = f.apply(photo)            # БПФ numpy, log2/exp2 в float64
 
 ## Документация
 
-Схемы в каталоге `docs/` генерируются из `docs/*.py`. Структура модулей
-и зависимости:
+- [docs/console.md](docs/console.md) — командная строка: флаги, режимы,
+  примеры, коды возврата (русский и английский в одном файле);
+- [docs/INSTALL.md](docs/INSTALL.md) — установка и системные зависимости;
+- схемы в каталоге `docs/` генерируются из `docs/*.py`. Структура модулей
+  и зависимости:
 
 ![Архитектура](docs/architecture.png)
 
 ## Тесты
 
 ```bash
-python -m pytest tests/ -q          # тесты
-python tests/test_all.py            # то же без pytest
+pip install -e ".[test]"            # pytest и flake8 (extras "test")
+python -m pytest tests/ -q          # 270 тестов
+python tests/test_all.py            # то же без pytest (только stdlib)
 ```
 
-Подробности — в [INSTALL.md](INSTALL.md).
+Если `pytest` не установлен (`No module named pytest`), установите extras
+`pip install -e ".[test]"` (или `pip install pytest`), либо запустите
+`python tests/test_all.py`. На Linux/macOS без активации venv используйте
+`python3` и `python3 -m pytest`.
+
+Подробности — в [docs/INSTALL.md](docs/INSTALL.md).
 
 Тесты проверяют инварианты модели `I = E·R`: прозрачность единичного
-усиления, согласованность БПФ с наивным ДПФ, восстановление атрибутов из
-кадра, корректность дополнения и окон, работу с фото. Синтетические сцены
-для тестов — в `tests/synthetic_images.py`.
+усиления, согласованность БПФ с наивным ДПФ, согласованность ДКП с
+определением и схемой Махоула, ортонормальность и Парсеваль, восстановление
+атрибутов из кадра, корректность дополнения и окон, работу с фото.
+Синтетические сцены для тестов — в `tests/synthetic_images.py`.
 
 ## Ссылки
 
@@ -466,6 +567,15 @@ python tests/test_all.py            # то же без pytest
      colour space — sRGB.
  13. CIPA DC-008-2012. Exchangeable image file format for digital still
      cameras: Exif Version 2.3. Camera & Imaging Products Association, 2012.
+ 14. Hwang H., Haddad R.A. Adaptive Median Filters: New Algorithms and
+     Results // IEEE Transactions on Image Processing. 1995. Vol. 4,
+     No. 4. P. 499–502. DOI: 10.1109/83.370679.
+ 15. Ahmed N., Natarajan T., Rao K.R. Discrete Cosine Transform // IEEE
+     Transactions on Computers. 1974. Vol. C-23, No. 1. P. 90–93.
+     DOI: 10.1109/T-C.1974.223784.
+ 16. Makhoul J. A Fast Cosine Transform in One and Two Dimensions // IEEE
+     Transactions on Acoustics, Speech, and Signal Processing. 1980.
+     Vol. 28, No. 1. P. 27–34. DOI: 10.1109/TASSP.1980.1163351.
 
 ## Благодарности
 

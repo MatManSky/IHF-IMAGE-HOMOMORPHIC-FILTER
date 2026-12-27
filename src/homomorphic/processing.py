@@ -11,14 +11,17 @@ I = E·R -> log2 -> БПФ -> НЧ·lf_gain + ВЧ·hf_gain -> ОБПФ -> exp2
 Баланс белого: white_balance / white_balance_gains подбирают усиления НЧ
 из модели I = E·R. gray_world / gray_world_gains для сравнения.
 
-Замена освещённости по точки или на нейтральный белый: make_E.
+Замена освещённости по точке или на нейтральный белый: make_E.
 """
 
 import numpy as np
+from concurrent.futures.process import BrokenProcessPool
 
 from . import filtration
-from .color_filter import CHANNELS, color_homomorphic_filter
-from .filter import MIN_VALUE, homomorphic_filter
+from .color_filter import (
+    CHANNELS, color_homomorphic_filter, _pool, _drop_pool,
+)
+from .filter import MIN_VALUE, homomorphic_filter, _validate_transform
 
 
 def temperature_gains(temperature: float) -> tuple:
@@ -42,6 +45,8 @@ def shift_temperature(
     pad: str = "reflect",
     window: str = None,
     use_float64: bool = False,
+    ripple: float = filtration.RIPPLE_DEFAULT,
+    transform: str = "fft",
 ) -> np.ndarray:
     """
     Сдвинуть температуру освещения цветного изображения.
@@ -51,7 +56,8 @@ def shift_temperature(
                поднимает и обнуляет на выходе сам гомоморфный фильтр)
         temperature: > 0 — холоднее, < 0 — теплее (|temperature| < 1)
         остальные: как у color_homomorphic_filter (фильтры, hf_gain,
-                   d0, order, pad, window, use_float64)
+                   d0, order, pad, window, use_float64, ripple,
+                   transform)
 
     Возвращает:
         numpy.ndarray: int64 формы (n, m, 3); диапазон не ограничен 0..255,
@@ -60,6 +66,7 @@ def shift_temperature(
     f = color_homomorphic_filter(
         lf_filter, hf_filter, temperature_gains(temperature), hf_gain,
         d0, order, pad, window, use_float64=use_float64,
+        ripple=ripple, transform=transform,
     )
     return f.apply(image)
 
@@ -159,7 +166,7 @@ def white_balance(image: np.ndarray, mask=None, uniform: float = 1.0,
                  сжимается только вариация света, а не цвет.
         hf_gain: усиление деталей (1.0 — не трогать)
         **params: как у color_homomorphic_filter (lf_filter, hf_filter,
-                  d0, order, pad, window, use_float64)
+                  d0, order, pad, window, use_float64, ripple, transform)
 
     Возвращает:
         numpy.ndarray: int64 формы входа; диапазон не ограничен 0..255,
@@ -173,14 +180,29 @@ def white_balance(image: np.ndarray, mask=None, uniform: float = 1.0,
             f"uniform={uniform}: ожидается 0 < uniform <= 1 "
             f"(1 — не сжимать неравномерность света)"
         )
+    _validate_transform(params.get("transform", "fft"))
     gains = white_balance_gains(image, mask)
     if uniform == 1.0:
+        # Как в ветке uniform<1: по умолчанию зеркальное
+        # дополнение, а не pad=None из color_homomorphic_filter
+        params.setdefault("pad", "reflect")
         f = color_homomorphic_filter(lf_gain=gains, hf_gain=hf_gain,
                                      **params)
         return f.apply(image)
 
     # uniform < 1: сжать вариацию НЧ вокруг среднего, сохранив цвет
-    rgb, roi = _frame_and_roi(image, mask)
+    allowed = {
+        "lf_filter", "hf_filter", "d0", "order", "pad", "window",
+        "use_float64", "ripple", "transform",
+    }
+    unknown = sorted(set(params) - allowed)
+    if unknown:
+        raise TypeError(
+            "white_balance(uniform<1): неподдерживаемые параметры: "
+            + ", ".join(unknown)
+        )
+    values = np.asarray(image, dtype=np.float64)
+    rgb, roi = _frame_and_roi(values, mask)
     level = np.log2(np.maximum(rgb, MIN_VALUE))
     means = level.mean(axis=(0, 1)) if roi is None else level[roi].mean(axis=0)
     restore = 2.0 ** ((1.0 - uniform) * float(means.mean()))
@@ -192,15 +214,19 @@ def white_balance(image: np.ndarray, mask=None, uniform: float = 1.0,
     pad = params.get("pad", "reflect")
     window = params.get("window")
     use_float64 = params.get("use_float64", False)
+    ripple = params.get("ripple", filtration.RIPPLE_DEFAULT)
+    transform = params.get("transform", "fft")
 
-    out = []
-    for k in range(CHANNELS):
-        core = homomorphic_filter(lf_filter, hf_filter,
-                                  uniform * gains[k], hf_gain, d0, order,
-                                  use_float64=use_float64)
-        out.append(core.apply(rgb[..., k], pad=pad, window=window,
-                              as_float=True))
-    return np.floor(np.stack(out, axis=2) * restore + 0.5).astype(np.int64)
+    jobs = [(rgb[..., k], lf_filter, hf_filter, uniform * gains[k],
+             hf_gain, d0, order, pad, window, use_float64, ripple,
+             transform)
+            for k in range(CHANNELS)]
+    out = _map_channels(_apply_channel, jobs, rgb.shape[:2], use_float64)
+    out = np.floor(np.stack(out, axis=2) * restore + 0.5).astype(np.int64)
+    if values.shape[2] == CHANNELS + 1:
+        alpha = np.floor(values[..., CHANNELS] + 0.5).astype(np.int64)
+        out = np.concatenate([out, alpha[..., np.newaxis]], axis=2)
+    return out
 
 
 def gray_world_gains(image: np.ndarray, mask=None) -> tuple:
@@ -233,18 +259,58 @@ def balance(values: np.ndarray) -> str:
             f"B-R={means[2] - means[0]:+6.2f}")
 
 
+def _split_channel(job):
+    # Карты E/R одного канала (задача для пула процессов)
+    (channel, lf_filter, hf_filter, d0, order, pad, window,
+     use_float64, ripple, transform) = job
+    single = homomorphic_filter(lf_filter, hf_filter, d0=d0, order=order,
+                                ripple=ripple, use_float64=use_float64,
+                                transform=transform)
+    return single.split(channel, pad=pad, window=window)
+
+
+def _apply_channel(job):
+    # Отфильтрованный канал (задача для пула процессов)
+    (channel, lf_filter, hf_filter, lf_gain, hf_gain, d0, order, pad,
+     window, use_float64, ripple, transform) = job
+    single = homomorphic_filter(lf_filter, hf_filter, lf_gain, hf_gain,
+                                d0, order, ripple=ripple,
+                                use_float64=use_float64,
+                                transform=transform)
+    return single.apply(channel, pad=pad, window=window, as_float=True)
+
+
+# Пороги включения пула процессов для 3 каналов (white_balance, make_E):
+_PARALLEL_MIN_PIXELS_F64 = 1_500_000 # 1600x1200
+_PARALLEL_MIN_PIXELS_MPFR = 16_384 # 128x128
+
+
+def _map_channels(function, jobs, shape, use_float64: bool = False) -> list:
+    # Выполнить задачи по каналам: на больших кадрах пулом процессов,
+    # иначе последовательно; при недоступности пула — откат на последовательный
+    threshold = (_PARALLEL_MIN_PIXELS_F64 if use_float64
+                 else _PARALLEL_MIN_PIXELS_MPFR)
+    if shape[0] * shape[1] >= threshold:
+        try:
+            return list(_pool().map(function, jobs))
+        except (BrokenProcessPool, OSError):
+            _drop_pool()
+    return [function(job) for job in jobs]
+
+
 def _split_illumination(values: np.ndarray, lf_filter: str, hf_filter: str,
                         d0: float, order: int, pad: str, window: str,
-                        use_float64: bool = False):
+                        use_float64: bool = False,
+                        ripple: float = filtration.RIPPLE_DEFAULT,
+                        transform: str = "fft"):
     # Карты E (освещённости) и R (коэффициента отражения) по каналам
-    f = homomorphic_filter(lf_filter, hf_filter, d0=d0, order=order,
-                           use_float64=use_float64)
-    e_maps, r_maps = [], []
-    for k in range(CHANNELS):
-        e_map, r_map = f.split(values[..., k], pad=pad, window=window)
-        e_maps.append(e_map)
-        r_maps.append(r_map)
-    return np.stack(e_maps, axis=2), np.stack(r_maps, axis=2)
+    jobs = [(values[..., k], lf_filter, hf_filter, d0, order, pad, window,
+             use_float64, ripple, transform) for k in range(CHANNELS)]
+    results = _map_channels(_split_channel, jobs, values.shape[:2],
+                            use_float64)
+    e_maps = np.stack([item[0] for item in results], axis=2)
+    r_maps = np.stack([item[1] for item in results], axis=2)
+    return e_maps, r_maps
 
 
 def make_E(
@@ -262,18 +328,23 @@ def make_E(
     pad: str = "reflect",
     window: str = None,
     use_float64: bool = False,
+    ripple: float = filtration.RIPPLE_DEFAULT,
+    transform: str = "fft",
 ) -> np.ndarray:
     """
     Заменить освещённость в кадре E на другую.
 
     Режимы (mode):
         "pixel"   — освещение по освещённости точки (x, y);
-        "neutral" — освещение — нейтральный белый свет.
+        "neutral" — нейтральный белый свет: цвет освещения выравнивается
+                    по белому эталону (WB-усиления НЧ-карты), эталон
+                    получает white_level по всем каналам, цвет
+                    поверхностей (R) сохраняется.
 
     Параметры:
         image: цветной кадр (n, m, 3) или (n, m, 4), значения >= 0
                (нули поднимает и обнуляет на выходе фильтр);
-               альфа-канал проходит без изменений
+               альфа-канал не фильтруется
         mode: "pixel" | "neutral"
         x, y: координаты точки для режима "pixel"
         white_level: целевой уровень белого в режиме "neutral" (0..255]
@@ -285,6 +356,9 @@ def make_E(
         d0, order, pad, window: как у homomorphic_filter
         use_float64: True — быстрый float64-тракт (БПФ numpy) для
               разделения E/R; False (по умолчанию) — MPFR
+        ripple: неравномерность Чебышёва в полосе, дБ
+              (используется фильтрами chebyshev1)
+        transform: "fft" (по умолчанию) — БПФ; "dct" — ДКП-II
 
     Возвращает:
         numpy.ndarray: int64 формы входа; диапазон не ограничен 0..255,
@@ -294,6 +368,7 @@ def make_E(
         ValueError: кадр не цветной, неизвестный mode, точка вне кадра,
                     white_level вне (0, 255], маска не той формы или пуста
     """
+    _validate_transform(transform)
     values = np.asarray(image, dtype=np.float64)
     if values.ndim != 3 or values.shape[2] not in (CHANNELS, CHANNELS + 1):
         raise ValueError(
@@ -311,19 +386,13 @@ def make_E(
         )
     rgb = values[..., :CHANNELS]
     n, m = rgb.shape[:2]
-
-    e_maps, r_maps = _split_illumination(rgb, lf_filter, hf_filter, d0,
-                                         order, pad, window, use_float64)
-
+    roi = None
     if mode == "pixel":
         if not (0 <= x < m and 0 <= y < n):
             raise ValueError(
                 f"точка ({x},{y}) вне кадра {m}x{n}")
-        e_target = np.array([float(e_maps[y, x, k])
-                             for k in range(CHANNELS)])
-        out = e_target * r_maps
     else:
-        # Нейтральный свет: калибровка по белому эталону (маска)
+        # Нейтральный свет: маска белого эталона проверяется до фильтра
         if mask is None:
             gray = rgb.mean(axis=2)
             mask = gray >= np.percentile(gray, mask_percentile)
@@ -333,20 +402,31 @@ def make_E(
                 f"mask: ожидается форма {(n, m)}, получена {roi.shape}")
         if not roi.any():
             raise ValueError("mask: маска пуста — калибровать не по чему")
-        r_key = np.array([float(r_maps[..., k][roi].mean())
-                          for k in range(CHANNELS)])
-        if np.any(r_key <= 0.0):
+
+    e_maps, r_maps = _split_illumination(rgb, lf_filter, hf_filter, d0,
+                                         order, pad, window, use_float64,
+                                         ripple, transform)
+
+    if mode == "pixel":
+        e_target = np.array([float(e_maps[y, x, k])
+                             for k in range(CHANNELS)])
+        out = e_target * r_maps
+    else:
+        # Нейтральный свет: цвет освещения выравнивается по белому
+        # эталону (WB-усиления НЧ-карты, как lf_gain), ВЧ-карта R
+        # (цвет поверхностей) сохраняется; уровень эталона -> white_level
+        gains = np.array(white_balance_gains(rgb, roi))
+        with np.errstate(over="ignore", invalid="ignore"):
+            e_wb = e_maps ** gains
+        prod = e_wb * r_maps
+        level = float(prod[roi].mean())
+        if not np.isfinite(level) or level <= 0.0:
             raise ValueError(
-                f"эталон вырожден по каналам: R_key = {r_key.tolist()}"
-            )
-        e_target = np.array([white_level / v for v in r_key])
-        prod = e_target * r_maps
-        lum = (0.299 * prod[..., 0] + 0.587 * prod[..., 1]
-               + 0.114 * prod[..., 2])
-        out = np.repeat(lum[..., None], CHANNELS, axis=2)
+                f"эталон вырожден: средний уровень {level}")
+        out = prod * (white_level / level)
 
     out = np.floor(out + 0.5).astype(np.int64)
     if values.shape[2] == CHANNELS + 1:
-        out = np.concatenate(
-            [out, values[..., CHANNELS:].astype(np.int64)], axis=2)
+        alpha = np.floor(values[..., CHANNELS] + 0.5).astype(np.int64)
+        out = np.concatenate([out, alpha[..., np.newaxis]], axis=2)
     return out

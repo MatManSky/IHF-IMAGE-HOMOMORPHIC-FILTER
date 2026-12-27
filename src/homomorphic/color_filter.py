@@ -44,7 +44,7 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
 from . import filtration
-from .filter import homomorphic_filter
+from .filter import homomorphic_filter, _validate_transform
 
 # Число цветовых каналов (RGB); альфа идёт четвёртым каналом
 CHANNELS = 3
@@ -198,9 +198,11 @@ def _rct_inverse(rct, use_float64: bool = False) -> np.ndarray:
 def _filter_channel(job) -> np.ndarray:
     # Рабочая функция пула: фильтрация одного канала в дочернем процессе.
     (channel, lf_filter, hf_filter, lf_gain, hf_gain, d0, order,
-     pad, window, use_mpfr, use_float64) = job
+     pad, window, use_mpfr, use_float64, ripple, transform) = job
     single = homomorphic_filter(lf_filter, hf_filter, lf_gain, hf_gain,
-                                d0, order, use_float64=use_float64)
+                                d0, order, ripple=ripple,
+                                use_float64=use_float64,
+                                transform=transform)
     if use_mpfr:
         # mpfr-путь: float64 → mpfr-матрица → log2 → БПФ → exp2(mpfr)
         mpfr_matrix = [[mpfr(v) for v in row]
@@ -275,26 +277,38 @@ class color_homomorphic_filter:
         denoise_sigma_space: float = 1.0,
         denoise_sigma_range: float = 15.0,
         use_float64: bool = False,
+        ripple: float = filtration.RIPPLE_DEFAULT,
+        denoise_method: str = "bilateral",
+        denoise_max_radius: int = 3,
+        transform: str = "fft",
     ):
         """
         Параметры шумоподавления (только для режимов "ycbcr" и "rct"):
-            denoise: master-переключатель билатерного фильтра на яркости
+            denoise: master-переключатель шумоподавления на яркости
             filter_place: "off" | "before" | "after" | "before_and_after"
+            denoise_method: "bilateral" | "adaptive_median" |
+                "bilateral+adaptive_median"
             denoise_radius / denoise_sigma_space / denoise_sigma_range:
                 параметры bilateral в шкале яркости 0..255
+            denoise_max_radius: макс. полуразмер окна адап. мед. фильтра
             use_float64: True — быстрый float64-тракт фильтра (БПФ numpy)
                 во всех режимах (в "ycbcr"/"rct" преобразование цвета
                 тоже в float64); False — MPFR-тракт
+            ripple: неравномерность Чебышёва в полосе, дБ
+                (используется фильтрами chebyshev1)
+            transform: "fft" (по умолчанию) — БПФ; "dct" — ортонормированное
+                ДКП-II (во всех режимах, включая яркость ycbcr/rct)
 
         Исключения:
             ValueError: если mode неизвестен, усиления не скаляры в
-                Y-режиме, filter_place неизвестен или denoise=True в
-                "rgb"-режиме
+                Y-режиме, filter_place, denoise_method или transform
+                неизвестны или denoise=True в "rgb"-режиме
         """
         # photo.py импортирует этот модуль, поэтому импорт внутри метода:
         # так нет циклической зависимости, а константы остаются одни
-        from .photo import DENOISE_PLACES
+        from .photo import DENOISE_PLACES, normalize_denoise_methods
 
+        _validate_transform(transform)
         if mode not in _COLOR_MODES:
             raise ValueError(
                 f"Неизвестный режим цвета: '{mode}'. "
@@ -305,12 +319,12 @@ class color_homomorphic_filter:
                 f"Неизвестная позиция шумоподавления: '{filter_place}'. "
                 f"Доступные: {DENOISE_PLACES}."
             )
+        methods = normalize_denoise_methods(denoise_method)
         if denoise and mode == "rgb":
             raise ValueError(
                 "denoise доступен только в режимах 'ycbcr' и 'rct', где "
                 "фильтруется одна яркость; в 'rgb'-режиме поканальная "
-                "фильтрация разрушает границы, которые защищает "
-                "билатерный вес."
+                "фильтрация разрушает цветовые границы."
             )
         self._lf_filter = lf_filter
         self._hf_filter = hf_filter
@@ -322,13 +336,21 @@ class color_homomorphic_filter:
         self._window = window
         self._mode = mode
         self._use_float64 = bool(use_float64)
+        self._ripple = ripple
+        self._transform = transform
         self._denoise = bool(denoise)
         self._filter_place = filter_place
-        self._denoise_params = {
-            "radius": denoise_radius,
-            "sigma_space": denoise_sigma_space,
-            "sigma_range": denoise_sigma_range,
-        }
+        self._denoise_methods = methods
+        self._denoise_method = "+".join(methods)
+        self._denoise_params = {}
+        if "bilateral" in methods:
+            self._denoise_params.update(
+                radius=denoise_radius,
+                sigma_space=denoise_sigma_space,
+                sigma_range=denoise_sigma_range,
+            )
+        if "adaptive_median" in methods:
+            self._denoise_params["max_radius"] = denoise_max_radius
         # В режимах ycbcr и rct усиления применяются к яркости
         if mode in ("ycbcr", "rct"):
             for name, gains in (("lf_gain", self._lf_gain),
@@ -345,7 +367,8 @@ class color_homomorphic_filter:
             if (lf, hf) not in self._filters:
                 self._filters[(lf, hf)] = homomorphic_filter(
                     lf_filter, hf_filter, lf, hf, d0, order,
-                    use_float64=use_float64)
+                    ripple=ripple, use_float64=use_float64,
+                    transform=transform)
 
     def apply(self, image: np.ndarray,
               parallel: bool = None,
@@ -443,22 +466,25 @@ class color_homomorphic_filter:
 
     def _denoise_y(self, y_matrix):
         """
-        Билатерный фильтр матрицы яркости (float64-массив или mpfr-список).
+        Шумоподавление матрицы яркости (float64-массив или mpfr-список).
 
         Для float64-массива (use_float64=True) возвращает float64-массив;
-        для mpfr-списка переводит в float64, применяет photo.bilateral
-        и возвращает mpfr-список той же формы.
+        для mpfr-списка переводит в float64, применяет photo.denoise
+        выбранным методом и возвращает mpfr-список той же формы.
         """
-        from .photo import bilateral
+        from .photo import denoise
 
         if isinstance(y_matrix, np.ndarray):
-            return bilateral(np.asarray(y_matrix, dtype=np.float64),
-                             **self._denoise_params)
+            return denoise(np.asarray(y_matrix, dtype=np.float64),
+                           enabled=True, method=self._denoise_methods,
+                           **self._denoise_params)
         float_arr = np.array(
             [[float(v) for v in line] for line in y_matrix],
             dtype=np.float64,
         )
-        denoised = bilateral(float_arr, **self._denoise_params)
+        denoised = denoise(float_arr, enabled=True,
+                           method=self._denoise_methods,
+                           **self._denoise_params)
         return [[mpfr(v) for v in line] for line in denoised]
 
     def _apply_rgb(self, rgb: np.ndarray,
@@ -489,14 +515,16 @@ class color_homomorphic_filter:
             jobs = [
                 (rgb[:, :, k], self._lf_filter, self._hf_filter,
                  self._lf_gain[k], self._hf_gain[k], self._d0, self._order,
-                 self._pad, self._window, True, False)
+                 self._pad, self._window, True, False, self._ripple,
+                 self._transform)
                 for k in range(CHANNELS)
             ]
         else:
             jobs = [
                 (rgb[:, :, k], self._lf_filter, self._hf_filter,
                  self._lf_gain[k], self._hf_gain[k], self._d0, self._order,
-                 self._pad, self._window, False, self._use_float64)
+                 self._pad, self._window, False, self._use_float64,
+                 self._ripple, self._transform)
                 for k in range(CHANNELS)
             ]
         try:

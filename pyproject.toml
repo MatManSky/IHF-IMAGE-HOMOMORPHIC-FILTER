@@ -22,7 +22,7 @@ dependencies = [
 ]
 
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
@@ -38,6 +38,9 @@ classifiers = [
 [project.optional-dependencies]
 test = ["pytest>=8.0", "flake8>=7.0"]
 docs = ["matplotlib>=3.5"]
+
+[project.scripts]
+homomorphic = "homomorphic.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/MatManSky/IHF-IMAGE-HOMOMORPHIC-FILTER"

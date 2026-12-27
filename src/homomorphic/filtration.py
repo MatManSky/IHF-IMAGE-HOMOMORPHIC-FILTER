@@ -24,10 +24,44 @@ import numpy as np
 # Параметры фильтров по умолчанию
 D0_DEFAULT = None        # частота среза: None -> min(n,m)/4
 ORDER_DEFAULT = 2        # порядок фильтра
-RIPPLE_DB_DEFAULT = 1.0  # неравномерность Чебышёва в полосе, дБ
+RIPPLE_DEFAULT = 1.0     # неравномерность Чебышёва в полосе, дБ
 
 
-def _allpass_matrix(n: int, m: int, use_float64: bool = False):
+def _validate_d0(d0) -> None:
+    # Частота среза: None (авто) или положительное конечное число
+    if d0 is None:
+        return
+    value = float(d0)
+    if not np.isfinite(value) or value <= 0.0:
+        raise ValueError(
+            f"d0={d0}: ожидается положительное число или None"
+        )
+
+
+def _validate_order(order) -> None:
+    # Порядок фильтра: целое >= 1
+    if isinstance(order, bool) or not isinstance(order, (int, np.integer)):
+        raise ValueError(f"order={order}: ожидается целое >= 1")
+    if order < 1:
+        raise ValueError(f"order={order}: ожидается целое >= 1")
+
+
+def _validate_ripple(ripple) -> None:
+    # Неравномерность Чебышёва: неотрицательное конечное число, дБ
+    value = float(ripple)
+    if not np.isfinite(value) or value < 0.0:
+        raise ValueError(f"ripple={ripple}: ожидается число >= 0")
+
+
+def _validate_filter_params(d0, order, ripple) -> None:
+    # Общая проверка параметров фильтра (вызывается из homomorphic_filter)
+    _validate_d0(d0)
+    _validate_order(order)
+    _validate_ripple(ripple)
+
+
+def _allpass_matrix(n: int, m: int, use_float64: bool = False,
+                    grid: str = "fft"):
     """Allpass: H(u,v) = 1 — все частоты проходят без изменений."""
     if use_float64:
         return np.ones((n, m), dtype=np.float64)
@@ -35,28 +69,56 @@ def _allpass_matrix(n: int, m: int, use_float64: bool = False):
     return [[one] * m for _ in range(n)]
 
 
-def _squared_distances(n: int, m: int, use_float64: bool = False) -> tuple:
+# Частотные сетки: БПФ (по умолчанию) или ДКП-II
+GRIDS = ("fft", "dct")
+
+
+def _validate_grid(grid: str) -> None:
+    # Проверка частотной сетки: БПФ или ДКП
+    if grid not in GRIDS:
+        raise ValueError(
+            f"Неизвестная частотная сетка: '{grid}'. "
+            f"Доступные: {GRIDS}."
+        )
+
+
+def _squared_distances(n: int, m: int, use_float64: bool = False,
+                       grid: str = "fft") -> tuple:
     """
-    Квадраты расстояний: du^2 по строкам, dv^2 по столбцам.
-    D(u,v) = sqrt(du^2 + dv^2), где du = min(u, n-u), dv = min(v, m-v)
+    Квадраты частотных расстояний: du^2 по строкам, dv^2 по столбцам.
+    D(u,v) = sqrt(du^2 + dv^2):
+        grid="fft" — du = min(u, n-u), dv = min(v, m-v);
+        grid="dct" — du = u/2, dv = v/2: индекс k ДКП-II соответствует
+                     углу pi*k/n, то есть k/2 бинам БПФ.
     """
+    _validate_grid(grid)
     if use_float64:
         rows = np.arange(n, dtype=np.float64)
         cols = np.arange(m, dtype=np.float64)
-        du = np.minimum(rows, n - rows)
-        dv = np.minimum(cols, m - cols)
+        if grid == "dct":
+            du = rows / 2.0
+            dv = cols / 2.0
+        else:
+            du = np.minimum(rows, n - rows)
+            dv = np.minimum(cols, m - cols)
         return du * du, dv * dv
+    if grid == "dct":
+        # u^2/4 — точное двоичное значение в mpfr (кэш по целому u^2+v^2)
+        du2 = [mpfr(u * u) / 4 for u in range(n)]
+        dv2 = [mpfr(v * v) / 4 for v in range(m)]
+        return du2, dv2
     du2 = [min(u, n - u) ** 2 for u in range(n)]
     dv2 = [min(v, m - v) ** 2 for v in range(m)]
     return du2, dv2
 
 
-def _distance_matrix(n: int, m: int, use_float64: bool = False):
+def _distance_matrix(n: int, m: int, use_float64: bool = False,
+                     grid: str = "fft"):
     # Расстояние от частоты (u,v) до DC
     if use_float64:
-        du2, dv2 = _squared_distances(n, m, True)
+        du2, dv2 = _squared_distances(n, m, True, grid)
         return np.sqrt(du2[:, None] + dv2[None, :])
-    return _from_distance(n, m, lambda d: d)
+    return _from_distance(n, m, lambda d: d, grid=grid)
 
 
 def _chebyshev_t(order: int, x) -> "mpfr":
@@ -73,16 +135,15 @@ def _chebyshev_t(order: int, x) -> "mpfr":
     return t
 
 
-def _from_distance(n: int, m: int, h_of_d) -> list:
+def _from_distance(n: int, m: int, h_of_d, grid: str = "fft") -> list:
     """
     Матрица H(u,v) = h(D(u,v)) — формула от расстояния до DC.
 
-    Значение зависит только от целого du^2 + dv^2.
+    Значение зависит только от du^2 + dv^2 (целого или mpfr-ключа).
     Корень и вся формула считаются один раз на каждое
     встреченное значение.
     """
-    du2_list, dv2_list = _squared_distances(n, m)
-    d_cache: dict = {}
+    du2_list, dv2_list = _squared_distances(n, m, grid=grid)
     h_cache: dict = {}
     out = []
     for du2 in du2_list:
@@ -91,10 +152,7 @@ def _from_distance(n: int, m: int, h_of_d) -> list:
             key = du2 + dv2
             h = h_cache.get(key)
             if h is None:
-                d = d_cache.get(key)
-                if d is None:
-                    d = gmpy2.sqrt(mpfr(key))
-                    d_cache[key] = d
+                d = gmpy2.sqrt(mpfr(key))
                 h = h_of_d(d)
                 h_cache[key] = h
             row.append(h)
@@ -119,6 +177,7 @@ def _cutoff(d0, n: int, m: int, use_float64: bool = False):
     Частота среза D0: явное значение — в пикселях,
     None (по умолчанию) — четверть min(n, m).
     """
+    _validate_d0(d0)
     if d0 is None:
         if use_float64:
             return min(n, m) / 4.0
@@ -133,16 +192,19 @@ def _lp_butterworth_matrix(
     d0: float = D0_DEFAULT,
     order: int = ORDER_DEFAULT,
     use_float64: bool = False,
+    grid: str = "fft",
 ):
     """
     ФНЧ Баттерворта: H = 1 / (1 + (D/D0)^(2*order)).
     Максимально гладкая АЧХ в полосе пропускания (без пульсаций)
     """
+    _validate_order(order)
     d0 = _cutoff(d0, n, m, use_float64)
     if use_float64:
-        d = _distance_matrix(n, m, True)
+        d = _distance_matrix(n, m, True, grid)
         return 1.0 / (1.0 + (d / d0) ** (2 * order))
-    return _from_distance(n, m, lambda d: 1 / (1 + (d / d0) ** (2 * order)))
+    return _from_distance(n, m, lambda d: 1 / (1 + (d / d0) ** (2 * order)),
+                          grid=grid)
 
 
 def _lp_chebyshev1_matrix(
@@ -150,34 +212,35 @@ def _lp_chebyshev1_matrix(
     m: int,
     d0: float = D0_DEFAULT,
     order: int = ORDER_DEFAULT,
-    ripple_db: float = RIPPLE_DB_DEFAULT,
+    ripple: float = RIPPLE_DEFAULT,
     use_float64: bool = False,
+    grid: str = "fft",
 ):
     """
     ФНЧ Чебышёва первого рода:
     |H| = 1 / sqrt(1 + eps^2 * T_order^2(D/D0)),
-    eps = sqrt(10^(ripple_db/10) - 1)
+    eps = sqrt(10^(ripple/10) - 1)
     Равноволновая пульсация в полосе пропускания: усиление
     """
+    _validate_order(order)
+    _validate_ripple(ripple)
     d0 = _cutoff(d0, n, m, use_float64)
     if use_float64:
-        eps2 = 10.0 ** (ripple_db / 10.0) - 1.0
-        x = _distance_matrix(n, m, True) / d0
-        if order == 0:
-            t = np.ones_like(x)
-        else:
-            t_prev = np.ones_like(x)
-            t = x
-            for _ in range(2, order + 1):
-                t_prev, t = t, 2.0 * x * t - t_prev
+        eps2 = 10.0 ** (ripple / 10.0) - 1.0
+        x = _distance_matrix(n, m, True, grid) / d0
+        t_prev = np.ones_like(x)
+        t = x
+        for _ in range(2, order + 1):
+            t_prev, t = t, 2.0 * x * t - t_prev
         return 1.0 / np.sqrt(1.0 + eps2 * t * t)
-    eps2 = mpfr(10) ** (mpfr(ripple_db) / 10) - 1
+    eps2 = mpfr(10) ** (mpfr(ripple) / 10) - 1
     return _from_distance(
         n,
         m,
         lambda d: 1 / gmpy2.sqrt(
             1 + eps2 * _chebyshev_t(order, d / d0) ** 2
         ),
+        grid=grid,
     )
 
 
@@ -186,6 +249,7 @@ def _lp_gaussian_matrix(
     m: int,
     d0: float = D0_DEFAULT,
     use_float64: bool = False,
+    grid: str = "fft",
 ):
     """
     ФНЧ Гаусса: H = exp(-D^2 / (2*D0^2)),
@@ -194,10 +258,11 @@ def _lp_gaussian_matrix(
     """
     d0 = _cutoff(d0, n, m, use_float64)
     if use_float64:
-        d = _distance_matrix(n, m, True)
+        d = _distance_matrix(n, m, True, grid)
         return np.exp(-(d * d) / (2.0 * d0 * d0))
     inv_2d0sq = 1 / (2 * d0 * d0)
-    return _from_distance(n, m, lambda d: gmpy2.exp(-(d * d) * inv_2d0sq))
+    return _from_distance(n, m, lambda d: gmpy2.exp(-(d * d) * inv_2d0sq),
+                          grid=grid)
 
 
 # ФВЧ (высокие частоты — коэффициент отражения)
@@ -207,10 +272,12 @@ def _hp_butterworth_matrix(
     d0: float = D0_DEFAULT,
     order: int = ORDER_DEFAULT,
     use_float64: bool = False,
+    grid: str = "fft",
 ):
     """ФВЧ Баттерворта: H = 1 − ФНЧ Баттерворта."""
     return _complement(
-        _lp_butterworth_matrix(n, m, d0, order, use_float64), use_float64)
+        _lp_butterworth_matrix(n, m, d0, order, use_float64, grid),
+        use_float64)
 
 
 def _hp_chebyshev1_matrix(
@@ -218,12 +285,13 @@ def _hp_chebyshev1_matrix(
     m: int,
     d0: float = D0_DEFAULT,
     order: int = ORDER_DEFAULT,
-    ripple_db: float = RIPPLE_DB_DEFAULT,
+    ripple: float = RIPPLE_DEFAULT,
     use_float64: bool = False,
+    grid: str = "fft",
 ):
     """ФВЧ Чебышёва первого рода: H = 1 − ФНЧ Чебышёва."""
     return _complement(
-        _lp_chebyshev1_matrix(n, m, d0, order, ripple_db, use_float64),
+        _lp_chebyshev1_matrix(n, m, d0, order, ripple, use_float64, grid),
         use_float64)
 
 
@@ -232,10 +300,11 @@ def _hp_gaussian_matrix(
     m: int,
     d0: float = D0_DEFAULT,
     use_float64: bool = False,
+    grid: str = "fft",
 ):
     """ФВЧ Гаусса: H = 1 − ФНЧ Гаусса."""
     return _complement(
-        _lp_gaussian_matrix(n, m, d0, use_float64), use_float64)
+        _lp_gaussian_matrix(n, m, d0, use_float64, grid), use_float64)
 
 
 # Типы фильтров
@@ -255,7 +324,7 @@ DEFAULT_HF_FILTER = "hp_butterworth"
 
 
 def get_filter(name: str, n: int, m: int, use_float64: bool = False,
-               **params) -> list:
+               grid: str = "fft", **params) -> list | np.ndarray:
     """
     Получить матрицу H(u,v) размера n x m.
 
@@ -265,7 +334,9 @@ def get_filter(name: str, n: int, m: int, use_float64: bool = False,
         m: количество столбцов
         use_float64: False (по умолчанию) — матрица H из mpfr;
               True — векторная float64-матрица numpy
-        **params: параметры фильтра (d0, order, ripple_db); каждому
+        grid: "fft" (по умолчанию) — du = min(u, n-u);
+              "dct" — du = u/2 (индекс ДКП-II = половина бина БПФ)
+        **params: параметры фильтра (d0, order, ripple); каждому
               фильтру передаются только те, что нужны
 
     Возвращает:
@@ -273,17 +344,19 @@ def get_filter(name: str, n: int, m: int, use_float64: bool = False,
         float64-массив (n, m) при use_float64=True
 
     Исключения:
-        ValueError: если name не из реестра
+        ValueError: если name не из реестра или grid неизвестна
     """
     if name not in _filter_types:
         raise ValueError(
             f"Неизвестный тип фильтра: '{name}'. "
             f"Доступные: {sorted(_filter_types)}."
         )
+    _validate_grid(grid)
     matrix_of = _filter_types[name]
     declared = inspect.signature(matrix_of).parameters
-    kwargs = {k: v for k, v in params.items()
-              if k in declared and k != "use_float64"}
+    kwargs = {k: v for k, v in params.items() if k in declared}
+    if "grid" in declared:
+        kwargs["grid"] = grid
     return matrix_of(n, m, use_float64=use_float64, **kwargs)
 
 
@@ -357,7 +430,7 @@ DEFAULT_WINDOW = "tukey"
 
 
 def get_window(name: str, n: int, m: int, use_float64: bool = False,
-               **params) -> list:
+               **params) -> list | np.ndarray:
     """
     Получить матрицу окна w(i,j) размера n x m (1 — сигнал нетронут).
 

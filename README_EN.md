@@ -7,12 +7,7 @@
 **Version**: `python -c "import homomorphic; print(homomorphic.__version__)"`
 
 **Install**: `pip install homomorphic` — from PyPI; `pip install -e .` — from
-source (see [INSTALL.md](INSTALL.md))
-
-**Implemented**: the basic pipeline, grayscale and color photo processing
-(per-channel, by luma ITU-R BT.601, and fully reversible via RCT),
-bilateral denoising before and/or after homomorphic filtering,
-white balance, 8/10/12/16-bit output, tests and partial documentation.
+source (see [docs/INSTALL.md](docs/INSTALL.md))
 
 ![Homomorphic filter stages](docs/homomorphic_schema_en.png)
 
@@ -31,16 +26,35 @@ pip install -r requirements.txt
 The run and test commands below assume an activated environment
 (`python` works on every OS inside it). Details and system dependencies
 (`libgmp`, `libmpfr`, `libmpc`) — see
-[INSTALL.md](INSTALL.md).
+[docs/INSTALL.md](docs/INSTALL.md).
 
 ## Running
 
 ```bash
-python -m pytest tests -q         # 215 tests
+pip install -e ".[test]"          # pytest and flake8 for running tests
+python -m pytest tests -q         # 270 tests
+python tests/test_all.py          # same without pytest (stdlib only)
 python examples/bw_image.py       # Grayscale photo
 python examples/color_image_ycbcr.py # Color photo (YCbCr)
 python examples/color_image.py    # Color photo (RGB)
+python examples/color_change_lum.py # illumination -> neutral white light
 ```
+
+If `pytest` is missing (`No module named pytest`), run
+`pip install -e ".[test]"` (or `pip install pytest`), or use
+`python tests/test_all.py` — the tests work without pytest as well.
+
+## Command line
+
+After `pip install -e .` the `homomorphic` command is available (or use
+`python -m homomorphic` without installation):
+
+```bash
+homomorphic examples/pic1.png --use-float64                    # grayscale, float64
+homomorphic examples/pic3_small.png --mode ycbcr --use-float64 # color, luma Y only
+```
+
+Full CLI guide: [docs/console.md](docs/console.md).
 
 ## Usage
 
@@ -155,12 +169,15 @@ out = make_E(photo, mode="pixel", x=452, y=484)
 
 # Neutral white light: reference (brightness mask) -> white_level
 out = make_E(photo, mode="neutral", white_level=245.0)
+
+# Same in the fast float64 path and/or via DCT
+out = make_E(photo, mode="neutral", use_float64=True, transform="dct")
 ```
 
 | Mode | `E_target` | Result |
 |---|---|---|
 | `"pixel"` | `E[y, x]` per channel | light of point `(x, y)` over the frame |
-| `"neutral"` | `white_level / R_key` by reference | colorless frame: luma in all three channels |
+| `"neutral"` | light colour — WB by reference, level → `white_level` | white light: neutral reference, R colour kept |
 
 Parameters: `mask` (white reference ROI; `None` — brightness percentile
 mask `mask_percentile`, default 60), `white_level` (default 245), filters
@@ -259,33 +276,64 @@ The output mode `output="srgb"` implements the exact piecewise IEC
 61966-2-1 transfer function (linear toe segment + power 2.4) instead of
 the plain 2.2 gamma approximation.
 
-### Denoising (bilateral filter)
+### Denoising (bilateral filter and adaptive median AMF)
 
-A bilateral filter is used (Tomasi & Manduchi, 1998): a neighbor's weight is
-the product of a distance-based Gaussian (`sigma_space`) and an intensity-based
-Gaussian (`sigma_range`). Computed in float64 — MPFR is redundant here.
-Disabled by default (`DENOISE_DEFAULT = False`).
+Two methods are available (`denoise_method`):
+
+- `"bilateral"` (default) — bilateral filter (Tomasi & Manduchi, 1998):
+  a neighbor's weight is the product of a distance-based Gaussian
+  (`sigma_space`) and an intensity-based Gaussian (`sigma_range`). Good for
+  Gaussian noise, preserves edges;
+- `"adaptive_median"` — adaptive median filter AMF (Hwang & Haddad, 1995)
+  for impulse “salt and pepper” noise: the window starts at 3×3 and grows up
+  to `(2·max_radius+1)²` (`max_radius` defaults to 3) until the median lies
+  strictly inside the window range (level A); then a pixel outside the range
+  is replaced by the median, while a pixel inside is kept (level B). On a
+  perfectly flat region with only one impulse polarity the median lies on the
+  window boundary, and the classical AMF keeps the pixel unchanged. A color
+  frame is filtered component-wise; for RGBA the alpha channel is unchanged.
+
+Both methods are computed in float64 — MPFR is redundant here. Disabled by
+default (`DENOISE_DEFAULT = False`).
+
+The methods can be **combined**: `denoise_method` accepts the string
+`"bilateral+adaptive_median"` (joined by `+`) or a tuple/list of names,
+e.g. `("adaptive_median", "bilateral")`. Methods are applied in order (the
+order affects the result), duplicates are removed; parameters of both
+methods are passed in one call (`radius`, `sigma_space`, `sigma_range`,
+`max_radius`), while keys foreign to the selected set raise `ValueError`.
+The combination works at all positions (`before`, `after`,
+`before_and_after`) and in color luma modes (`ycbcr`, `rct`).
 
 **Three ways to connect the filter.**
 
 **1. Standalone function after output:**
 
 ```python
-from homomorphic.photo import photo_filter, denoise, read_gray, write_gray
+from homomorphic.photo import (photo_filter, denoise, adaptive_median,
+                               read_gray, write_gray)
 
 out = photo_filter.to_uint8(filtered)
-write_gray("out.png", denoise(out, True))                          # enabled
+write_gray("out.png", denoise(out, True))                          # bilateral
 write_gray("out.png", denoise(out, True, radius=3, sigma_range=25.0))
+write_gray("out.png", denoise(out, True, method="adaptive_median",
+                              max_radius=3))
+write_gray("out.png", denoise(out, True,
+                              method="bilateral+adaptive_median",
+                              radius=3, sigma_range=25.0, max_radius=3))
+write_gray("out.png", adaptive_median(out, max_radius=3))          # directly
 ```
 
-**2. Via `process()` — choose position relative to the homomorphic filter:**
+**2. Via `process()` — choose method and position relative to the
+homomorphic filter:**
 
 ```python
 from homomorphic.photo import photo_filter, read_gray, write_gray
 
 photo = read_gray("examples/pic1.png")
 f = photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0,
-                 denoise=True, filter_place="before")
+                 denoise=True, filter_place="before",
+                 denoise_method="adaptive_median", denoise_max_radius=3)
 write_gray("out.png", f.process(photo))
 write_gray("out12.png", f.process(photo, bits=12))  # sigma_range scales
 ```
@@ -294,7 +342,7 @@ write_gray("out12.png", f.process(photo, bits=12))  # sigma_range scales
 
 | Position | What it does |
 |---|---|
-| `"off"` | bilateral filter is not applied |
+| `"off"` | denoising is not applied |
 | `"before"` | **before** the homomorphic filter, in the input scale |
 | `"after"` (default) | **after** output, in the `0..2^bits−1` scale |
 | `"before_and_after"` | on both sides |
@@ -310,15 +358,17 @@ protects):
 ```python
 f = color_homomorphic_filter(lf_gain=0.75, hf_gain=2.0, mode="ycbcr",
                              denoise=True, filter_place="before",
-                             denoise_radius=2, denoise_sigma_space=1.0,
-                             denoise_sigma_range=15.0)
+                             denoise_method="adaptive_median",
+                             denoise_max_radius=3)
 out = f.apply(photo)
 write_rgb("out.png", photo_filter.to_uint8(out, output="percentile_ycbcr"))
 ```
 
-**Parameters:** `radius` — half-window size, the frame is processed with a
-`(2·radius+1)²` window; `sigma_space` — in pixels; `sigma_range` — in output
-scale counts (15 for 8-bit, ~3850 for 16).
+**Parameters:** for bilateral, `radius` is the half-window size, the frame is
+processed with a `(2·radius+1)²` window; `sigma_space` — in pixels;
+`sigma_range` — in output scale counts (15 for 8-bit, ~3850 for 16). For
+adaptive_median, `max_radius` is the maximum half-window size (3 → windows
+3×3, 5×5, 7×7).
 
 ### Debugging
 `apply_info` prints every pipeline stage line by line:
@@ -333,9 +383,47 @@ Filter types (`filtration.py`): `lp_butterworth`/`hp_butterworth`,
 The LPF/HPF pair must be consistent: `HP = 1 − LP` from the same family.
 
 Details: cutoff frequency `d0`, order `order`, Chebyshev passband ripple
-`ripple_db`, padding methods (`pad="zero"|"reflect"`), windows (`hann`/`tukey`) —
+`ripple`, padding methods (`pad="zero"|"reflect"`), windows (`hann`/`tukey`) —
 see `homomorphic.filtration`; MIN_VALUE and the compensation of non-positive
 pixels — see `homomorphic.filter`.
+
+### Transform basis: FFT and DCT (`transform`)
+
+All entry points (`homomorphic_filter`, `photo_filter`,
+`color_homomorphic_filter`, `shift_temperature`, `white_balance`, `make_E`,
+CLI `--transform`) accept the `transform` parameter:
+
+- `transform="fft"` (default) — FFT, backward compatible;
+- `transform="dct"` — orthonormal DCT-II (forward) and DCT-III (inverse,
+  matrix `Cᵀ`), separable 2D: rows, then columns;
+  `C[k, j] = c[k]·cos(π·k·(2j+1)/(2N))`, `c[0] = sqrt(1/N)`,
+  `c[k>0] = sqrt(2/N)`, `CᵀC = CCᵀ = I` (Ahmed–Natarajan–Rao, 1974).
+
+In the MPFR path, power-of-two lengths use Makhoul's scheme via an FFT of
+length `2N` (Makhoul, 1980) with 256-bit cosines and scales; other lengths
+use the naive cosine matrix `O(N²)`. With `use_float64=True` Makhoul's scheme
+runs via `np.fft.fft` of length `2N` for any size. float64 and MPFR results
+agree.
+
+DCT frequency grid: `du = u/2`, `dv = v/2`, `D = 0.5·sqrt(u² + v²)` — a
+DCT-II index corresponds to half an FFT bin. `d0` stays in FFT bins, so
+`d0 = min(n, m)/4` gives the same physical cutoff as for the FFT.
+
+DCT is not a convolution: multiplying the DCT spectrum by the frequency
+response is not a linear convolution, so `fft` and `dct` results need not
+coincide (two bases are compared). `pad` is not needed for DCT correctness:
+DCT-II implicitly extends the frame evenly-symmetrically about half-sample
+points; `pad="reflect"`/`"zero"` are still available and pad the frame to a
+power of two.
+
+```python
+from homomorphic.filter import homomorphic_filter
+
+f = homomorphic_filter(lf_gain=0.75, hf_gain=2.0, d0=30.0,
+                       use_float64=True, transform="dct")
+out = f.apply(photo, pad="reflect")
+e_map, r_map = f.split(photo, pad="reflect")   # split inherits the basis
+```
 
 ### Fast float64 pipeline (`use_float64=True`)
 
@@ -355,13 +443,18 @@ out = f.apply(photo)            # numpy FFT, log2/exp2 in float64
   runs in float64 (the result matches the MPFR path);
 - `use_float64=True` accepts only numpy input (not an mpfr matrix) and is
   incompatible with `use_mpfr=True` in `color_homomorphic_filter.apply`;
+- `white_balance(uniform<1)` and `make_E` process the three channels in
+  parallel with a process pool on large frames (threshold `1 500 000`
+  pixels for float64, `16 384` for MPFR; falls back to sequential
+  computation if the pool is unavailable); the result is bit-identical to
+  the sequential run;
 - float64 (~1e-15) is enough for 8- or 12-bit output.
 
 **Padding (`pad`):**
 
 | Where | Default | `pad=None` in MPFR |
 |---|---|---|
-| `homomorphic_filter`, `color_homomorphic_filter` | `None` | non-power-of-two size — direct O(n²) DFT and `UserWarning` |
+| `homomorphic_filter`, `color_homomorphic_filter` | `None` | non-power-of-two size — direct O(n²) DFT (or naive DCT with `transform="dct"`) and `UserWarning` |
 | `photo_filter`, `make_E`, `shift_temperature`, `white_balance` | `"reflect"` | — |
 | any filter with `use_float64=True` | — | fast for any size, no warning |
 
@@ -380,6 +473,7 @@ use `pad="reflect"` for illumination replacement (`make_E`).
 | `examples/bw_image.py` | `pic1.png` → `pic1_processed.png` | Grayscale photo, `lf_gain=0.75`, `hf_gain=2.0`, default stretch |
 | `examples/color_image.py` | `pic3_small.png` → `pic3_small_cold.png` | Color, cooler illumination: `lf_gain=(0.99, 1.0, 1.01)` |
 | `examples/color_image_ycbcr.py` | `pic3_small.png` → `pic3_small_ycbcr.png` | Color, luma-only Y (BT.601), stretch `percentile_ycbcr` |
+| `examples/color_change_lum.py` | `pic4.jpg` → `pic4_neutral.png` | Illumination replacement with neutral white light (`make_E(mode="neutral")`), `use_float64=True`, `percentile` stretch |
 
 Processing schematics — dashed insets are the optional denoise: before the
 filter in the input scale, or after output in the `0..2^bits−1` scale:
@@ -392,24 +486,34 @@ in `color_image_ycbcr.py` it is on.
 
 ## Documentation
 
-Schematics in the `docs/` directory are generated from `docs/*.py`. Module
-structure and dependencies:
+- [docs/console.md](docs/console.md) — command line: flags, modes,
+  examples, exit codes (Russian and English in one file);
+- [docs/INSTALL.md](docs/INSTALL.md) — installation and system dependencies;
+- schematics in the `docs/` directory are generated from `docs/*.py`.
+  Module structure and dependencies:
 
 ![Architecture](docs/architecture_en.png)
 
 ## Tests
 
 ```bash
-python -m pytest tests/ -q          # tests
-python tests/test_all.py            # same without pytest
+pip install -e ".[test]"            # pytest and flake8 (extras "test")
+python -m pytest tests/ -q          # 270 tests
+python tests/test_all.py            # same without pytest (stdlib only)
 ```
 
-Details — see [INSTALL.md](INSTALL.md).
+If `pytest` is missing (`No module named pytest`), install the extras
+`pip install -e ".[test]"` (or `pip install pytest`), or run
+`python tests/test_all.py`. On Linux/macOS without an activated venv use
+`python3` and `python3 -m pytest`.
+
+Details — see [docs/INSTALL.md](docs/INSTALL.md).
 
 Tests verify the invariants of the `I = E·R` model: unity-gain transparency,
-FFT-to-DFT consistency, attribute recovery from frames, correctness of padding
-and windows, and photo processing. Synthetic test scenes are in
-`tests/synthetic_images.py`.
+FFT-to-DFT consistency, DCT consistency with the definition and Makhoul's
+scheme, orthonormality and Parseval, attribute recovery from frames,
+correctness of padding and windows, and photo processing. Synthetic test
+scenes are in `tests/synthetic_images.py`.
 
 ## References
 
@@ -447,6 +551,15 @@ References are given in their original language.
      colour space — sRGB.
  13. CIPA DC-008-2012. Exchangeable image file format for digital still
      cameras: Exif Version 2.3. Camera & Imaging Products Association, 2012.
+ 14. Hwang H., Haddad R.A. Adaptive Median Filters: New Algorithms and
+     Results // IEEE Transactions on Image Processing. 1995. Vol. 4,
+     No. 4. P. 499–502. DOI: 10.1109/83.370679.
+ 15. Ahmed N., Natarajan T., Rao K.R. Discrete Cosine Transform // IEEE
+     Transactions on Computers. 1974. Vol. C-23, No. 1. P. 90–93.
+     DOI: 10.1109/T-C.1974.223784.
+ 16. Makhoul J. A Fast Cosine Transform in One and Two Dimensions // IEEE
+     Transactions on Acoustics, Speech, and Signal Processing. 1980.
+     Vol. 28, No. 1. P. 27–34. DOI: 10.1109/TASSP.1980.1163351.
 
 ## Acknowledgments
 I thank Konstantin Frantsevich Glassman for consultations on homomorphic filtering and image processing.

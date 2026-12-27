@@ -10,7 +10,7 @@ IHF — гомоморфная фильтрация изображений (Imag
 
     Основа:        homomorphic_filter, MIN_VALUE
     Фото:        photo_filter, read_gray, write_gray, read_rgb, write_rgb,
-                 bilateral, denoise
+                 bilateral, adaptive_median, denoise
     Цвет:        color_homomorphic_filter, CHANNELS, rgb_to_ycbcr,
                  ycbcr_to_rgb
     Прикладное:  temperature_gains, shift_temperature, make_colder,
@@ -38,6 +38,7 @@ from .photo import (
     read_rgb,
     write_rgb,
     bilateral,
+    adaptive_median,
     denoise,
 )
 from .color_filter import (
@@ -73,6 +74,7 @@ __all__ = [
     "read_rgb",
     "write_rgb",
     "bilateral",
+    "adaptive_median",
     "denoise",
     # Цвет
     "color_homomorphic_filter",

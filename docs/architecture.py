@@ -27,19 +27,28 @@ LANGS = {
         "title": "IHF — архитектура программного комплекса "
                  "гомоморфной фильтрации",
         "tests": ("tests/test_all.py",
-                  "215 тестов инвариантов;\nsynthetic_images.py —\n"
+                  "270 тестов инвариантов;\nsynthetic_images.py —\n"
                   "сцены для тестов"),
+        "cli": ("cli.py + __main__.py",
+                "homomorphic ... | python -m homomorphic\n"
+                "флаги: --lf/--hf/--d0/--order/--filter/--mode\n"
+                "--bits/--output/--denoise/--place/--denoise-method\n"
+                "--denoise-max-radius/--pad/--window/--transform/--wb\n"
+                "--parallel/--use-float64/--resize/--downscale/--info\n"
+                "--version; коды 0/1/2; папка рекурсивно"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
                                         "make_colder, make_warmer,\n"
                                         "white_balance, gray_world, gains,\n"
                                         "make_E — замена освещённости E"),
-        "bw_example": ("examples/bw_image.py", "ЧБ: pic1.png →\n"
-                                               "pic1_processed.png"),
+        "bw_example": ("examples/bw_image.py",
+                       "в оттенках серого: pic1.png →\n"
+                       "pic1_processed.png"),
         "color_example": ("examples/color_image*.py",
                           "цвет: pic3_small → _cold\n"
                           "ycbcr: → _ycbcr\n"
-                          "(mode=rgb | ycbcr)"),
+                          "(mode=rgb | ycbcr)\n"
+                          "белый свет: pic4 → _neutral"),
         "image": ("image.py", "create_image() (E, R, I = E·R)\n"
                               "набор типов E и R"),
         "color_filter": ("color_filter.py", "color_homomorphic_filter\n"
@@ -50,7 +59,8 @@ LANGS = {
                               "photo_filter (pad='reflect', use_float64)\n"
                               "to_uint8/10/12/16: no | percentile\n"
                               "| percentile_ycbcr | gamma\n"
-                              "bilateral, denoise — до и/или после (выкл)"),
+                              "bilateral, adaptive_median, denoise\n"
+                              "до и/или после (выкл)"),
         "filter_core": ("filter.py — ядро гомоморфной фильтрации "
                         "(MPFR 256 бит / float64)",
                         "homomorphic_filter: apply(image, pad, window), "
@@ -59,9 +69,9 @@ LANGS = {
                         "R вычитанием в log2)\n"
                         "стадии — как в photo_shema.py: вход → log2 → "
                         "окно + дополнение → прямое БПФ\n"
-                        "(Кули-Тьюки) → аффинная АЧХ c0 + c1·ФНЧ "
-                        "(ФВЧ = 1 − ФНЧ)\n"
-                        "→ обратное БПФ → анти-дополнение → exp2 → "
+                        "(Кули-Тьюки) или ДКП-II (transform=\"dct\", Махоул) "
+                        "→ аффинная АЧХ c0 + c1·ФНЧ (ФВЧ = 1 − ФНЧ)\n"
+                        "→ обратное БПФ/ДКП → анти-дополнение → exp2 → "
                         "округление → выход int64\n"
                         "pad = zero | reflect, окна hann | tukey "
                         "(делятся после ОБПФ);\n"
@@ -77,8 +87,8 @@ LANGS = {
                        "get_filter: lp/hp Баттерворт · Чебышёв-1 · "
                        "Гаусс · allpass "
                        "(ФВЧ = 1 − ФНЧ)\n"
-                       "get_window: hann · tukey; частотная сетка D(u, v); "
-                       "d0 = None → min(n, m)/4\n"
+                       "get_window: hann · tukey; частотная сетка D(u, v): "
+                       "fft (min) | dct (u/2); d0 = None → min(n, m)/4\n"
                        "use_float64=True — векторная float64-версия "
                        "(numpy)\n"
                        "filter вызывает get_filter/get_window; "
@@ -97,19 +107,28 @@ LANGS = {
         "title": "IHF — software architecture for "
                  "homomorphic image filtering",
         "tests": ("tests/test_all.py",
-                  "215 invariant tests;\nsynthetic_images.py —\n"
+                  "270 invariant tests;\nsynthetic_images.py —\n"
                   "scene generators"),
+        "cli": ("cli.py + __main__.py",
+                "homomorphic ... | python -m homomorphic\n"
+                "flags: --lf/--hf/--d0/--order/--filter/--mode\n"
+                "--bits/--output/--denoise/--place/--denoise-method\n"
+                "--denoise-max-radius/--pad/--window/--transform/--wb\n"
+                "--parallel/--use-float64/--resize/--downscale/--info\n"
+                "--version; exit 0/1/2; folder recursive"),
         "processing": ("processing.py", "temperature_gains (R, G, B)\n"
                                         "shift_temperature, balance,\n"
                                         "make_colder, make_warmer,\n"
                                         "white_balance, gray_world, gains,\n"
                                         "make_E — illumination swap"),
-        "bw_example": ("examples/bw_image.py", "BW: pic1.png →\n"
-                                               "pic1_processed.png"),
+        "bw_example": ("examples/bw_image.py",
+                       "grayscale: pic1.png →\n"
+                       "pic1_processed.png"),
         "color_example": ("examples/color_image*.py",
                           "color: pic3_small → _cold\n"
                           "ycbcr: → _ycbcr\n"
-                          "(mode=rgb | ycbcr)"),
+                          "(mode=rgb | ycbcr)\n"
+                          "white light: pic4 → _neutral"),
         "image": ("image.py", "create_image() (E, R, I = E·R)\n"
                               "E and R types set"),
         "color_filter": ("color_filter.py", "color_homomorphic_filter\n"
@@ -120,7 +139,8 @@ LANGS = {
                               "photo_filter (pad='reflect', use_float64)\n"
                               "to_uint8/10/12/16: no | percentile\n"
                               "| percentile_ycbcr | gamma\n"
-                              "bilateral, denoise — before/after (off)"),
+                              "bilateral, adaptive_median, denoise\n"
+                              "before/after (off)"),
         "filter_core": ("filter.py — homomorphic filtering core "
                         "(MPFR 256 bit / float64)",
                         "homomorphic_filter: apply(image, pad, window), "
@@ -129,9 +149,9 @@ LANGS = {
                         "R by subtraction in log2)\n"
                         "stages — as in photo_shema.py: input → log2 → "
                         "window + padding → direct DFT\n"
-                        "(Cooley-Tukey) → affine AFC c0 + c1·LPF "
-                        "(HPF = 1 − LPF)\n"
-                        "→ inverse DFT → anti-padding → exp2 → round "
+                        "(Cooley-Tukey) or DCT-II (transform=\"dct\", "
+                        "Makhoul) → affine AFC c0 + c1·LPF (HPF = 1 − LPF)\n"
+                        "→ inverse DFT/DCT → anti-padding → exp2 → round "
                         "→ output int64\n"
                         "pad = zero | reflect, windows hann | tukey "
                         "(divided after IDFT);\n"
@@ -146,8 +166,8 @@ LANGS = {
                        "get_filter: lp/hp Butterworth · Chebyshev-1 · "
                        "Gaussian · allpass "
                        "(HPF = 1 − LPF)\n"
-                       "get_window: hann · tukey; frequency grid D(u, v); "
-                       "d0 = None → min(n, m)/4\n"
+                       "get_window: hann · tukey; frequency grid D(u, v): "
+                       "fft (min) | dct (u/2); d0 = None → min(n, m)/4\n"
                        "use_float64=True — vectorised float64 version "
                        "(numpy)\n"
                        "filter calls get_filter/get_window; "
@@ -184,7 +204,7 @@ GAP_Y = 0.60         # базовый зазор между рядами (кор
 # Зазоры рядов снизу вверх (ROWS): libs→filtration расширен под двухстрочную
 # подпись, остальные сжаты до базы или чуть меньше — там идёт по одной
 # вертикальной стрелке.
-GAPS_Y = [0.78, GAP_Y, 0.50, 0.54]
+GAPS_Y = [0.78, GAP_Y, 0.50, 0.54, 0.54]
 HEAD_AREA = 0.76     # место под заголовок схемы и коридор над верхним рядом
 FOOT_AREA = 0.10     # поле снизу (легенда перенесена в зазор рядов)
 
@@ -201,6 +221,7 @@ ROWS = [
     ("core", ("filter_core",), False),
     ("middle", ("tests", "color_filter", "photo"), False),
     ("top", ("image", "processing", "bw_example", "color_example"), False),
+    ("cli", ("cli",), False),
 ]
 
 # Прямые зависимости: (источник, цель) — стрелка по общему x, направление
@@ -214,6 +235,7 @@ VLINKS = [
     ("filter_core", "photo"),
     ("libs", "filtration"),
     ("filtration", "filter_core"),
+    ("processing", "cli"),
 ]
 # Горизонтальные зависимости: стрелка между блоками одного ряда
 HLINKS = [
@@ -397,6 +419,21 @@ def _render(lang, fig, ax):
     lane = (bands["core"][1] + bands["middle"][0]) / 2
     _route(ax, [top("filter_core", slit), (slit, lane),
                 bottom("bw_example", slit)])
+
+    # cli -> color_filter и cli -> photo
+    lane_cli = (bands["middle"][1] + bands["top"][0]) / 2
+    slit_cf = ((boxes["processing"]["x"] + boxes["processing"]["w"] / 2
+                + boxes["bw_example"]["x"]
+                - boxes["bw_example"]["w"] / 2) / 2)
+    cf = boxes["color_filter"]
+    _route(ax, [bottom("cli", slit_cf), (slit_cf, lane_cli),
+                (cf["x"], lane_cli), top("color_filter", cf["x"])])
+    slit_ph = ((boxes["bw_example"]["x"] + boxes["bw_example"]["w"] / 2
+                + boxes["color_example"]["x"]
+                - boxes["color_example"]["w"] / 2) / 2)
+    ph = boxes["photo"]
+    _route(ax, [bottom("cli", slit_ph), (slit_ph, lane_cli),
+                (ph["x"], lane_cli), top("photo", ph["x"])])
 
     # Подпись — в зазоре между filtration и libs
     ax.text(MARGIN, (bands["libs"][1] + bands["filtration"][0]) / 2,

@@ -108,7 +108,8 @@ def check_api() -> None:
     import homomorphic.processing as processing
     needed = {
         photo: ["read_gray", "write_gray", "read_rgb", "write_rgb",
-                "photo_filter", "bilateral", "denoise"],
+                "photo_filter", "bilateral", "adaptive_median", "denoise",
+                "normalize_denoise_methods"],
         color_filter: ["color_homomorphic_filter", "CHANNELS",
                        "rgb_to_ycbcr", "ycbcr_to_rgb"],
         processing: ["temperature_gains", "make_colder", "make_warmer",
@@ -140,8 +141,17 @@ def check_api() -> None:
     assert processing.temperature_gains(0.01) == (0.99, 1.0, 1.01)
 
     assert {"before", "after"} <= set(photo.DENOISE_PLACES)
+    assert {"bilateral", "adaptive_median"} <= set(photo.DENOISE_METHODS)
+    assert photo.normalize_denoise_methods("bilateral+adaptive_median") == (
+        "bilateral", "adaptive_median")
     assert (sig(photo.photo_filter.__init__).parameters["filter_place"]
             .default == photo.DENOISE_PLACE_DEFAULT)
+    assert (sig(photo.photo_filter.__init__).parameters["denoise_method"]
+            .default == photo.DENOISE_METHOD_DEFAULT)
+    assert (sig(photo.adaptive_median).parameters["max_radius"]
+            .default == photo.AMF_RADIUS_DEFAULT)
+    assert "denoise_method" in sig(
+        color_filter.color_homomorphic_filter.__init__).parameters
     assert "filter_place" in sig(photo.photo_filter.process).parameters
     for lang in LANGS:
         for text in LANGS[lang]["denoise"]:
@@ -155,6 +165,23 @@ def check_api() -> None:
                processing.make_E, processing.shift_temperature,
                filtration.get_filter, filtration.get_window):
         assert "use_float64" in sig(fn).parameters, fn
+
+    # Базис преобразования: transform="fft"|"dct" и сетка grid="fft"|"dct"
+    for fn in (hm_filter.homomorphic_filter.__init__,
+               photo.photo_filter.__init__,
+               color_filter.color_homomorphic_filter.__init__,
+               processing.make_E, processing.shift_temperature):
+        assert "transform" in sig(fn).parameters, fn
+        assert sig(fn).parameters["transform"].default == "fft", fn
+    assert "grid" in sig(filtration.get_filter).parameters
+    assert sig(filtration.get_filter).parameters["grid"].default == "fft"
+    assert hm_filter.TRANSFORMS == ("fft", "dct")
+    h_fft = filtration.get_filter("lp_butterworth", 8, 8, d0=2.0,
+                                  use_float64=True)
+    h_dct = filtration.get_filter("lp_butterworth", 8, 8, d0=2.0,
+                                  use_float64=True, grid="dct")
+    assert abs(float(h_fft[4, 0]) - 1.0 / 17.0) < 1e-12
+    assert abs(float(h_dct[4, 0]) - 0.5) < 1e-12
 
     # ycbcr-режим: параметр mode + отдельная растяжка по яркости
     assert "mode" in sig(

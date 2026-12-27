@@ -59,15 +59,21 @@ def test_no_name_shadowing():
     assert callable(builtins.filter)
 
 
+def _version_tuple(version: str) -> tuple:
+    """Числовые компоненты версии: "1.00" и "1.0" равны по PEP 440."""
+    return tuple(int(part) for part in version.split("."))
+
+
 def test_version_matches_pyproject():
-    """Версия пакета совпадает с pyproject.toml (черет attr)."""
+    """Версия пакета совпадает с pyproject.toml (через attr)."""
     import importlib.metadata
     try:
         dist_version = importlib.metadata.version("homomorphic")
     except importlib.metadata.PackageNotFoundError:
         # Пакет не установлен через pip, но импортируется через pythonpath
         return
-    assert dist_version == homomorphic.__version__, (
+    assert _version_tuple(dist_version) == _version_tuple(
+        homomorphic.__version__), (
         f"importlib.metadata: {dist_version}, homomorphic.__version__: "
         f"{homomorphic.__version__}"
     )

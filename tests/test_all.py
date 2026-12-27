@@ -37,12 +37,15 @@
     IEEE. 1968, Vol. 56, No. 8. P. 1264–1291.
 """
 
+import io
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import warnings
 import zlib
+from contextlib import redirect_stderr, redirect_stdout
 
 import numpy as np
 import gmpy2
@@ -52,6 +55,8 @@ from PIL import Image  # проверка контейнера PNG (16-битн�
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_ROOT, "src"))
 
+import homomorphic
+import homomorphic.cli as cli_mod
 import homomorphic.filtration as filtration
 import homomorphic.image as image_mod
 import homomorphic.photo as photo_mod
@@ -59,7 +64,8 @@ import homomorphic.processing as processing
 from homomorphic.filter import (
     homomorphic_filter, MIN_VALUE, _EPS, _WINDOW_FLOOR,
     _fft_1d, _dft_1d, _fft_2d, _twiddle_table,
-    _roots_of_unity, _bitrev_swaps)
+    _roots_of_unity, _bitrev_swaps,
+    _dct_1d, _dct_1d_direct, _dct_2d, _dct_matrix)
 from homomorphic.color_filter import color_homomorphic_filter
 from homomorphic.image import R_MIN
 
@@ -68,17 +74,8 @@ N, M = 16, 16
 
 
 # Переключить консоль Windows в UTF-8 для кириллицы в выводе тестов
-def _setup_console() -> None:
-    if sys.platform == "win32":
-        import ctypes
-        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
-        ctypes.windll.kernel32.SetConsoleCP(65001)
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
-    except (AttributeError, OSError):
-        pass
-
+# (общая функция с CLI — homomorphic.cli.setup_console)
+from homomorphic.cli import setup_console as _setup_console
 
 _setup_console()
 
@@ -233,6 +230,19 @@ def test_fractional_below_min_value_preserved_at_unity():
     assert bad == 0, f"единичное усиление исказило {bad} пикселов"
 
 
+def test_fractional_below_min_value_with_zero_mpfr():
+    """MPFR-тракт: при наличии нуля в кадре дробный пиксел в
+    (0, MIN_VALUE) не поднимается до MIN_VALUE (как в float64);
+    поднимается и обнуляется только неположительный."""
+    src = np.array([[0.5, 0.0], [200.0, 250.0]])
+    got = _filter(1.0, 1.0).apply(src, as_float=True)
+    assert abs(got[0, 0] - 0.5) < 1e-9, \
+        f"дробный 0.5 поднят до MIN_VALUE: {got[0, 0]}"
+    assert abs(got[0, 1]) < 1e-12, f"ноль не обнулён: {got[0, 1]}"
+    assert abs(got[1, 0] - 200.0) < 1e-9, f"200 искажено: {got[1, 0]}"
+    assert abs(got[1, 1] - 250.0) < 1e-9, f"250 искажено: {got[1, 1]}"
+
+
 def test_lift_mask_matches_actual_lift():
     """Инвариант раунда 11 (маска ↔ подъём): _lifted_pixels помечает
     ровно неположительные пикселы (<= 0), которые _logarithm поднимает
@@ -321,17 +331,17 @@ def test_every_filter_has_expected_dc_gain():
 
 def test_chebyshev_has_ripple_at_dc():
     """
-    Чебышёв 1-го рода: H(0,0) < 1 при ripple_db > 0 — это физика
+    Чебышёв 1-го рода: H(0,0) < 1 при ripple > 0 — это физика
     равноволновой пульсации в полосе пропускания
     """
     with_ripple = float(
         filtration.get_filter("lp_chebyshev1", 8, 8, d0=2.0,
-                              ripple_db=1.0)[0][0])
+                              ripple=1.0)[0][0])
     without_ripple = float(
         filtration.get_filter("lp_chebyshev1", 8, 8, d0=2.0,
-                              ripple_db=0.0)[0][0])
+                              ripple=0.0)[0][0])
     assert abs(without_ripple - 1.0) < 1e-9, "ripple=0: H(0,0) != 1"
-    assert with_ripple < without_ripple, "ripple_db=1.0 должно снижать H(0,0)"
+    assert with_ripple < without_ripple, "ripple=1.0 должно снижать H(0,0)"
 
 
 def test_butterworth_is_monotone():
@@ -399,6 +409,34 @@ def test_mismatched_filter_pair_is_rejected():
     не должна проходить."""
     assert _raises(ValueError, homomorphic_filter,
                    "lp_butterworth", "hp_gaussian", 1.0, 1.0, 4.0, 2)
+
+
+def test_filter_parameters_validation():
+    """Библиотека отклоняет d0 <= 0, order < 1 и ripple < 0, как CLI."""
+    for params in ({"d0": 0}, {"d0": -5}, {"d0": float("nan")},
+                   {"order": 0}, {"order": -1}, {"order": 2.0},
+                   {"ripple": -1}, {"ripple": float("nan")}):
+        assert _raises(ValueError, homomorphic_filter, **params), params
+    assert _raises(ValueError, filtration.get_filter,
+                   "lp_butterworth", 8, 8, d0=0)
+    assert _raises(ValueError, filtration.get_filter,
+                   "lp_butterworth", 8, 8, d0=-5)
+    assert _raises(ValueError, filtration.get_filter,
+                   "lp_butterworth", 8, 8, order=0)
+    assert _raises(ValueError, filtration.get_filter,
+                   "lp_chebyshev1", 8, 8, ripple=-1)
+    assert _raises(ValueError, filtration.get_filter,
+                   "lp_chebyshev1", 8, 8, order=0)
+    # ripple=0 допустим (плоская АЧХ Чебышёва)
+    h = filtration.get_filter("lp_chebyshev1", 8, 8, d0=2.0, ripple=0.0)
+    assert abs(float(h[0][0].real) - 1.0) < 1e-12
+
+
+def test_gains_must_be_finite():
+    """lf_gain/hf_gain: nan и inf отклоняются сразу при создании фильтра."""
+    for params in ({"lf_gain": float("nan")}, {"lf_gain": float("inf")},
+                   {"hf_gain": float("nan")}, {"hf_gain": float("-inf")}):
+        assert _raises(ValueError, homomorphic_filter, **params), params
 
 
 # Физическая модель
@@ -1290,7 +1328,7 @@ def test_percentile_ycbcr_keeps_chroma():
 
 
 def test_percentile_ycbcr_gray_matches_percentile():
-    """Для ч/б кадра percentile_ycbcr эквивалентен percentile"""
+    """Для кадра в оттенках серого percentile_ycbcr эквивалентен percentile"""
     rng = np.random.default_rng(32)
     image = rng.integers(1, 256, (16, 24)).astype(np.float64)
     f = homomorphic_filter(lf_gain=0.7, hf_gain=1.8, d0=4.0)
@@ -1298,7 +1336,7 @@ def test_percentile_ycbcr_gray_matches_percentile():
     a = photo_mod.photo_filter.to_uint8(out)
     b = photo_mod.photo_filter.to_uint8(out, output="percentile_ycbcr")
     assert np.array_equal(a, b), "percentile_ycbcr разошёлся с " \
-        "percentile на ч/б кадре"
+        "percentile на кадре в оттенках серого"
 
 
 # Температура освещения
@@ -1416,13 +1454,18 @@ def test_wb_gains_match_1_white_point():
 
 
 def test_wb_gains_reject_wrong_shape():
-    """white_balance_gains бросает ValueError при неверной форме."""
+    """white_balance_gains: RGBA принимается, неверная форма — ValueError."""
     gray = np.ones((48, 48), dtype=np.int64)
     assert _raises(ValueError, processing.white_balance_gains, gray), \
         "серый кадр принят как цветной"
-    rgba = np.ones((48, 48, 4), dtype=np.int64)
-    assert _raises(ValueError, processing.white_balance_gains, rgba), \
-        "RGBA кадр принят"
+    img, mask = _wb_frame()
+    rgba = np.dstack([img, np.full(img.shape[:2], 77, dtype=np.int64)])
+    assert np.allclose(processing.white_balance_gains(rgba, mask),
+                       processing.white_balance_gains(img, mask)), \
+        "альфа-канал повлиял на усиления WB"
+    bad = np.ones((48, 48, 5), dtype=np.int64)
+    assert _raises(ValueError, processing.white_balance_gains, bad), \
+        "кадр с 5 каналами принят"
 
 
 def test_wb_reduces_channel_spread_on_masked_roi():
@@ -1547,6 +1590,30 @@ def test_gray_world_preserves_alpha():
         "gray_world изменил альфа-канал"
 
 
+def test_wb_preserves_alpha():
+    """white_balance сохраняет альфа-канал при uniform=1 и uniform<1."""
+    img, mask = _wb_frame()
+    alpha = np.full(img.shape[:2], 128, dtype=np.int64)
+    rgba = np.dstack([img, alpha])
+    for uniform in (1.0, 0.6):
+        kw = dict(uniform=uniform, hf_gain=0.0, d0=8.0, use_float64=True)
+        out = processing.white_balance(rgba, mask, **kw)
+        assert out.shape == rgba.shape, (uniform, out.shape)
+        assert np.array_equal(out[..., 3], alpha), \
+            f"uniform={uniform}: альфа изменилась"
+        ref = processing.white_balance(img, mask, **kw)
+        assert np.array_equal(out[..., :3], ref), \
+            f"uniform={uniform}: цвет разошёлся с RGB-кадром"
+
+
+def test_wb_uniform_rejects_unsupported_params():
+    """white_balance(uniform<1): лишний параметр — явный TypeError."""
+    img, mask = _wb_frame()
+    assert _raises(TypeError, processing.white_balance, img, mask,
+                   uniform=0.6, d0=8.0, use_float64=True, mode="ycbcr"), \
+        "неизвестный для uniform<1 параметр молча проигнорирован"
+
+
 def test_wb_error_on_empty_mask():
     """white_balance_gains бросает ValueError на пустой маске."""
     img, _ = _wb_frame()
@@ -1556,22 +1623,55 @@ def test_wb_error_on_empty_mask():
 
 
 # Замена освещённости (make_E)
-def test_make_e_neutral_is_colorless():
+def test_make_e_neutral_keeps_color():
     """
-    Нейтральный режим: результат бесцветен (R=G=B) и уровень эталона
-    выходит на white_level.
+    Нейтральный режим: белый эталон получает white_level по всем каналам,
+    а цвет поверхностей (R) сохраняется — кадр не обесцвечивается.
     """
     img, mask = _wb_frame()
     out = processing.make_E(img, mode="neutral", mask=mask,
                             white_level=200.0, d0=8.0)
     assert out.shape == img.shape, "форма результата изменилась"
     assert out.dtype == np.int64, f"тип результата {out.dtype}"
-    spread = np.abs(out[..., 0] - out[..., 1]).max()
-    spread += np.abs(out[..., 1] - out[..., 2]).max()
-    assert spread == 0, "нейтральный режим оставил хроматику"
-    level = out[..., 0][mask].mean()
-    assert abs(level - 200.0) < 3.0, \
-        f"уровень эталона {level:.1f} далёк от white_level=200"
+    for k in range(3):
+        level = out[..., k][mask].mean()
+        assert abs(level - 200.0) < 3.0, \
+            f"канал {k} эталона {level:.1f} далёк от white_level=200"
+    outside = ~mask
+    means = [out[..., k][outside].mean() for k in range(3)]
+    spread = max(means) - min(means)
+    assert spread > 5.0, \
+        f"нейтральный режим обесцветил кадр: средние {means}"
+
+
+def test_make_e_neutral_keeps_object_color():
+    """
+    Тёплый свет и красный объект: neutral выравнивает цвет освещения
+    по белому эталону (бумага -> white_level, R=G=B), а цвет объекта
+    сохраняется (красный квадрат остаётся красным, а не серым).
+    """
+    n = m = 64
+    yy, xx = np.mgrid[0:n, 0:m]
+    light = 1.0 - 0.25 * (xx / (m - 1))
+    e = np.stack([1.0 * light, 0.6 * light, 0.4 * light], axis=2)
+    r = np.full((n, m, 3), 0.85)
+    r[20:44, 20:44] = (0.85, 0.12, 0.12)
+    img = np.clip(e * r * 255.0, 0, 255)
+    mask = np.ones((n, m), dtype=bool)
+    mask[20:44, 20:44] = False
+    out = processing.make_E(img, mode="neutral", mask=mask,
+                            white_level=245.0, d0=8.0, use_float64=True)
+    paper = out[mask].astype(np.float64).mean(axis=0)
+    assert np.abs(paper - 245.0).max() < 3.0, \
+        f"эталон не нейтрален: {paper}"
+    square = out[20:44, 20:44].astype(np.float64).mean(axis=(0, 1))
+    red = square[0] - max(square[1], square[2])
+    assert red > 100.0, \
+        f"красный объект обесцветился: {square}"
+    # float64 и MPFR совпадают побитово
+    out_mpfr = processing.make_E(img, mode="neutral", mask=mask,
+                                 white_level=245.0, d0=8.0)
+    assert np.array_equal(out, out_mpfr), "f64 и MPFR разошлись"
 
 
 def test_make_e_pixel_flattens_illumination():
@@ -1610,6 +1710,55 @@ def test_make_e_rejects_bad_arguments():
                    white_level=300.0), "white_level > 255 принят"
     assert _raises(ValueError, processing.make_E, img[..., 0]), \
         "серый кадр принят цветной функцией"
+
+
+# Параллельная обработка каналов
+
+def test_parallel_channels_match_sequential():
+    """
+    Пул процессов в white_balance(uniform<1) и make_E даёт тот же
+    результат, что последовательная обработка трёх каналов.
+    """
+    img, mask = _wb_frame()
+    old_f64 = processing._PARALLEL_MIN_PIXELS_F64
+    old_mpfr = processing._PARALLEL_MIN_PIXELS_MPFR
+    kw_wb = dict(uniform=0.5, d0=8.0, use_float64=True)
+    kw_e = dict(mode="neutral", mask=mask, d0=8.0, use_float64=True)
+    try:
+        processing._PARALLEL_MIN_PIXELS_F64 = 10 ** 12
+        processing._PARALLEL_MIN_PIXELS_MPFR = 10 ** 12
+        wb_seq = processing.white_balance(img, mask, **kw_wb)
+        e_seq = processing.make_E(img, **kw_e)
+        processing._PARALLEL_MIN_PIXELS_F64 = 0
+        processing._PARALLEL_MIN_PIXELS_MPFR = 0
+        wb_par = processing.white_balance(img, mask, **kw_wb)
+        e_par = processing.make_E(img, **kw_e)
+    finally:
+        processing._PARALLEL_MIN_PIXELS_F64 = old_f64
+        processing._PARALLEL_MIN_PIXELS_MPFR = old_mpfr
+        processing._drop_pool()
+    assert np.array_equal(wb_seq, wb_par), \
+        "white_balance: пул процессов разошёлся с последовательным расчётом"
+    assert np.array_equal(e_seq, e_par), \
+        "make_E: пул процессов разошёлся с последовательным расчётом"
+
+
+def test_small_frames_skip_pool():
+    """Малые кадры обрабатываются последовательно, без пула процессов."""
+    img, mask = _wb_frame()
+
+    def boom():
+        raise AssertionError("пул процессов запущен для малого кадра")
+
+    old_pool = processing._pool
+    try:
+        processing._pool = boom
+        processing.white_balance(img, mask, uniform=0.5, d0=8.0,
+                                 use_float64=True)
+        processing.make_E(img, mode="neutral", mask=mask, d0=8.0,
+                          use_float64=True)
+    finally:
+        processing._pool = old_pool
 
 
 # Разделение E/R одним БПФ (homomorphic_filter.split)
@@ -1837,6 +1986,122 @@ def test_denoise_rejects_bad_params_and_shape():
          lambda: photo_mod.denoise(values, True, radius=-1)),
     ):
         assert _raises(ValueError, action), f"{label} принят"
+
+
+def test_adaptive_median_removes_salt_pepper():
+    """AMF убирает импульсный шум «соль и перец» на гладком градиенте."""
+    n, m = 64, 64
+    _, xx = np.mgrid[0:n, 0:m]
+    clean = 40.0 + 120.0 * xx / m
+    noisy = image_mod.add_salt_pepper_noise(clean, prob=0.1, seed=1)
+    denoised = photo_mod.adaptive_median(noisy, max_radius=3)
+    assert denoised.shape == clean.shape
+    assert denoised.dtype == np.float64
+    err_noisy = np.abs(noisy - clean).mean()
+    err_amf = np.abs(denoised - clean).mean()
+    assert err_amf < err_noisy / 10, (
+        f"MAE {err_noisy:.2f} -> {err_amf:.2f}: импульсы не убраны")
+    assert err_amf < 0.5, f"MAE {err_amf:.2f}: градиент искажён"
+
+
+def test_adaptive_median_keeps_edges_and_constant():
+    """Чистая ступенька и плоское поле не меняются; импульсы уходят."""
+    step = np.full((32, 32), 50, dtype=np.uint8)
+    step[:, 16:] = 200
+    assert np.array_equal(photo_mod.adaptive_median(step), step), \
+        "AMF размыл чистую ступеньку"
+    constant = np.full((16, 16), 77, dtype=np.uint8)
+    assert np.array_equal(photo_mod.adaptive_median(constant), constant), \
+        "AMF изменил плоское поле"
+    noisy = step.astype(np.float64)
+    noisy[4, 4] = 0
+    noisy[5, 5] = 255
+    noisy[4, 20] = 0
+    noisy[5, 21] = 255
+    denoised = photo_mod.adaptive_median(noisy, max_radius=3)
+    assert denoised[4, 4] == 50 and denoised[5, 5] == 50, "импульсы слева"
+    assert denoised[4, 20] == 200 and denoised[5, 21] == 200, \
+        "импульсы справа"
+
+
+def test_adaptive_median_shape_dtype_alpha_and_color():
+    """Форма/dtype/диапазон; RGBA не трогает альфу; цвет покомпонентно."""
+    values = np.full((N, M), 100, dtype=np.uint8)
+    values[3, 4] = 0
+    values[4, 4] = 255
+    out = photo_mod.adaptive_median(values)
+    assert out.shape == values.shape and out.dtype == np.uint8
+    assert out[3, 4] == 100 and out[4, 4] == 100
+    wide = photo_mod.adaptive_median(values.astype(np.uint16) * 257)
+    assert wide.dtype == np.uint16 and wide.max() <= 65535
+    assert np.array_equal(wide, out.astype(np.uint16) * 257), \
+        "uint16 не масштабируется как uint8"
+    alpha = np.full((N, M), 123, dtype=np.uint8)
+    rgb = np.full((N, M, 3), 100, dtype=np.uint8)
+    rgb[3, 4, 0] = 0
+    rgb[4, 4, 0] = 255
+    rgba = np.dstack([rgb, alpha])
+    den = photo_mod.adaptive_median(rgba)
+    assert den.shape == rgba.shape and den.dtype == np.uint8
+    assert np.array_equal(den[..., 3], alpha), "AMF изменил альфу"
+    assert den[3, 4, 0] == 100 and den[4, 4, 0] == 100
+    assert np.all(den[..., 1:3] == 100), "цветовые каналы затронуты"
+
+
+def test_adaptive_median_rejects_bad_params_and_shape():
+    values = np.zeros((N, M), dtype=np.uint8)
+    for label, action in (
+        ("max_radius=0",
+         lambda: photo_mod.adaptive_median(values, max_radius=0)),
+        ("max_radius=1.5",
+         lambda: photo_mod.adaptive_median(values, max_radius=1.5)),
+        ("кадр (n, m, 5)",
+         lambda: photo_mod.adaptive_median(np.zeros((N, M, 5)))),
+        ("кадр (n,)", lambda: photo_mod.adaptive_median(np.zeros(N))),
+        ("чужой метод",
+         lambda: photo_mod.denoise(values, True, method="nlm")),
+    ):
+        assert _raises(ValueError, action), f"{label} принят"
+
+
+def _amf_naive(img: np.ndarray, max_radius: int) -> np.ndarray:
+    # Эталон AMF по Hwang & Haddad: окна 3x3..S_max, уровни A и B
+    n, m = img.shape
+    padded = np.pad(img.astype(np.float64), max_radius, mode="symmetric")
+    out = img.astype(np.float64).copy()
+    for i in range(n):
+        for j in range(m):
+            for radius in range(1, max_radius + 1):
+                win = padded[i + max_radius - radius:
+                             i + max_radius + radius + 1,
+                             j + max_radius - radius:
+                             j + max_radius + radius + 1]
+                zmin, zmax = win.min(), win.max()
+                zmed = np.median(win)
+                if zmin < zmed < zmax:
+                    z = img[i, j]
+                    out[i, j] = z if zmin < z < zmax else zmed
+                    break
+    return out
+
+
+def test_adaptive_median_matches_naive_reference():
+    """Векторный AMF совпадает с наивным эталоном (уровни A/B, края)."""
+    rng = np.random.default_rng(7)
+    for max_radius in (1, 2, 3):
+        gray = rng.integers(10, 240, (24, 30)).astype(np.float64)
+        noisy = image_mod.add_salt_pepper_noise(gray, 0.15, seed=3)
+        assert np.array_equal(
+            photo_mod.adaptive_median(noisy, max_radius=max_radius),
+            _amf_naive(noisy, max_radius)), f"gray r={max_radius}"
+        rgb = rng.integers(10, 240, (20, 24, 3)).astype(np.float64)
+        noisy_rgb = image_mod.add_salt_pepper_noise(rgb, 0.15, seed=4)
+        want = np.stack(
+            [_amf_naive(noisy_rgb[..., k], max_radius)
+             for k in range(3)], axis=2)
+        assert np.array_equal(
+            photo_mod.adaptive_median(noisy_rgb, max_radius=max_radius),
+            want), f"rgb r={max_radius}"
 
 
 def test_unknown_pad_mode_is_rejected():
@@ -2121,7 +2386,7 @@ def test_afc_is_symmetric_about_center():
     """
     for name in ("lp_butterworth", "lp_gaussian", "lp_chebyshev1"):
         h = filtration.get_filter(name, 16, 20, d0=4.0, order=2,
-                                  ripple_db=1.0)
+                                  ripple=1.0)
         for u in range(1, 16):
             for v in range(1, 20):
                 assert h[u][v] == h[16 - u][20 - v], \
@@ -2882,6 +3147,119 @@ def test_process_rejects_unknown_place():
     assert _raises(ValueError, f.process, clean, 8, "percentile", "wrong")
 
 
+def test_denoise_method_dispatch_and_photo_filter():
+    """denoise(method=...) и photo_filter(denoise_method=...) -> AMF."""
+    values = _noisy_step()
+    assert photo_mod.DENOISE_METHOD_DEFAULT == "bilateral"
+    assert photo_mod.denoise(values, False, method="adaptive_median") is values
+    assert np.array_equal(
+        photo_mod.denoise(values, True, method="adaptive_median",
+                          max_radius=2),
+        photo_mod.adaptive_median(values, max_radius=2))
+    clean = _shadow_chess_64()
+    f = photo_mod.photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30,
+                               denoise=True, filter_place="after",
+                               denoise_method="adaptive_median",
+                               denoise_max_radius=2)
+    assert f.denoise_method == "adaptive_median"
+    got = f.process(clean)
+    manual = photo_mod.adaptive_median(
+        f.to_uint8(f.apply(clean)), max_radius=2)
+    assert np.array_equal(got, manual), "after AMF != adaptive_median"
+    f_before = photo_mod.photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30,
+                                      denoise=True, filter_place="before",
+                                      denoise_method="adaptive_median",
+                                      denoise_max_radius=2)
+    got_before = f_before.process(clean)
+    manual_before = f_before.to_uint8(
+        f_before.apply(photo_mod.adaptive_median(clean, max_radius=2)))
+    assert np.array_equal(got_before, manual_before), "before AMF != AMF"
+    assert _raises(ValueError, photo_mod.photo_filter,
+                   denoise_method="nlm")
+
+
+def test_adaptive_median_before_and_after():
+    """AMF работает на before/after/before_and_after (и на обоих сразу)."""
+    clean = _shadow_chess_64()
+    noisy = image_mod.add_salt_pepper_noise(clean, 0.05, seed=5)
+    results = {}
+    for place in photo_mod.DENOISE_PLACES:
+        f = photo_mod.photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30,
+                                   denoise=True, filter_place=place,
+                                   denoise_method="adaptive_median",
+                                   denoise_max_radius=2)
+        results[place] = f.process(noisy).tobytes()
+    assert len(set(results.values())) == 4, "позиции AMF совпали"
+    f = photo_mod.photo_filter(lf_gain=0.75, hf_gain=2.0, d0=30,
+                               denoise=True, filter_place="before_and_after",
+                               denoise_method="adaptive_median",
+                               denoise_max_radius=2)
+    manual = photo_mod.adaptive_median(
+        f.to_uint8(f.apply(photo_mod.adaptive_median(noisy, 2))), 2)
+    assert np.array_equal(f.process(noisy), manual), \
+        "before_and_after AMF != AMF -> фильтр -> AMF"
+
+
+def test_denoise_method_combination():
+    """bilateral+adaptive_median: цепочка, порядок, кортеж, чужие params."""
+    values = _noisy_step()
+    kw = dict(radius=2, sigma_space=1.0, sigma_range=15.0, max_radius=2)
+    combo = photo_mod.denoise(values, True,
+                              method="bilateral+adaptive_median", **kw)
+    manual = photo_mod.adaptive_median(
+        photo_mod.bilateral(values, radius=2, sigma_space=1.0,
+                            sigma_range=15.0), max_radius=2)
+    assert np.array_equal(combo, manual), "цепочка bilateral->AMF"
+    rev = photo_mod.denoise(values, True,
+                            method=("adaptive_median", "bilateral"), **kw)
+    manual_rev = photo_mod.bilateral(
+        photo_mod.adaptive_median(values, max_radius=2),
+        radius=2, sigma_space=1.0, sigma_range=15.0)
+    assert np.array_equal(rev, manual_rev), "цепочка AMF->bilateral"
+    assert not np.array_equal(combo, rev), "порядок методов не влияет"
+    assert _raises(ValueError, photo_mod.denoise, values, True,
+                   method="adaptive_median", radius=2)
+    assert _raises(ValueError, photo_mod.denoise, values, True,
+                   method="bilateral+unknown", **kw)
+    clean = _shadow_chess_64()
+    noisy = image_mod.add_salt_pepper_noise(clean, 0.05, seed=6)
+    f = photo_mod.photo_filter(
+        lf_gain=0.75, hf_gain=2.0, d0=30, denoise=True,
+        filter_place="before_and_after",
+        denoise_method="bilateral+adaptive_median", denoise_max_radius=2)
+    assert f.denoise_method == "bilateral+adaptive_median"
+    got = f.process(noisy)
+    manual = photo_mod.denoise(noisy, True,
+                               method="bilateral+adaptive_median", **kw)
+    manual = f.to_uint8(f.apply(manual))
+    manual = photo_mod.denoise(
+        manual, True, method="bilateral+adaptive_median", **kw)
+    assert np.array_equal(got, manual), "photo_filter combo != ручная цепочка"
+    f_tuple = photo_mod.photo_filter(
+        denoise_method=("adaptive_median", "bilateral"))
+    assert f_tuple.denoise_method == "adaptive_median+bilateral"
+    assert _raises(ValueError, photo_mod.photo_filter,
+                   denoise_method="bilateral+nlm")
+
+
+def test_color_denoise_method_combination():
+    """Цвет: цепочка bilateral+adaptive_median на яркости, порядок важен."""
+    rgb = _rgb_noisy_48()
+    kw = dict(mode="ycbcr", lf_gain=1.0, hf_gain=1.0, d0=10, denoise=True,
+              filter_place="before_and_after", denoise_max_radius=2)
+    forward = color_homomorphic_filter(
+        **dict(kw, denoise_method="bilateral+adaptive_median")).apply(rgb)
+    backward = color_homomorphic_filter(
+        **dict(kw, denoise_method=("adaptive_median", "bilateral"))).apply(rgb)
+    assert forward.shape == rgb.shape and forward.dtype == backward.dtype
+    assert not np.array_equal(forward, backward), "порядок в цвете не важен"
+    chroma_in = rgb_to_ycbcr(rgb)[..., 1:]
+    chroma_out = rgb_to_ycbcr(forward.astype(np.float64))[..., 1:]
+    assert np.abs(chroma_out - chroma_in).max() < 1e-9, "цветность ушла"
+    assert _raises(ValueError, color_homomorphic_filter,
+                   mode="ycbcr", denoise_method="bilateral+nlm")
+
+
 # color_homomorphic_filter: позиции на яркости
 
 
@@ -2970,6 +3348,32 @@ def test_color_denoise_touches_only_luma():
     assert np.abs(y_off - y_before).max() > 0.5, "яркость не изменилась"
 
 
+def test_color_denoise_method_adaptive_median():
+    """color_homomorphic_filter: AMF на яркости, цветность не трогает."""
+    rgb = _rgb_noisy_48()
+    kw = dict(mode="ycbcr", lf_gain=1.0, hf_gain=1.0, d0=10, denoise=True,
+              denoise_method="adaptive_median", denoise_max_radius=2)
+    off = color_homomorphic_filter(
+        **dict(kw, denoise=False)).apply(rgb)
+    for place in ("before", "after", "before_and_after"):
+        out = color_homomorphic_filter(
+            **dict(kw, filter_place=place)).apply(rgb)
+        assert out.shape == rgb.shape and out.dtype == off.dtype
+    before = color_homomorphic_filter(
+        **dict(kw, filter_place="before")).apply(rgb)
+    assert not np.array_equal(off, before), "AMF не изменил кадр"
+    chroma_in = rgb_to_ycbcr(rgb)[..., 1:]
+    chroma_out = rgb_to_ycbcr(before.astype(np.float64))[..., 1:]
+    assert np.abs(chroma_out - chroma_in).max() < 1e-9, "цветность ушла"
+    rct = color_homomorphic_filter(
+        mode="rct", lf_gain=1.0, hf_gain=1.0, d0=10, denoise=True,
+        filter_place="before", denoise_method="adaptive_median",
+        denoise_max_radius=2).apply(rgb)
+    assert rct.shape == rgb.shape and rct.dtype == off.dtype
+    assert _raises(ValueError, color_homomorphic_filter,
+                   denoise_method="nlm")
+
+
 
 
 # float64-тракт (use_float64=True) и pad=None
@@ -2983,7 +3387,7 @@ def _scene_small(n=16, m=16):
 
 def test_filtration_f64_matches_mpfr():
     """АЧХ и окна в float64 (numpy) совпадают с MPFR-версиями."""
-    params = {"d0": 3.0, "order": 3, "ripple_db": 1.0}
+    params = {"d0": 3.0, "order": 3, "ripple": 1.0}
     for name in filtration._filter_types:
         got = filtration.get_filter(name, 16, 12, use_float64=True,
                                     **params)
@@ -3087,7 +3491,7 @@ def test_float64_pad_none_is_cyclic():
     got = f.apply(src, pad=None, as_float=True)
     log = np.log2(src)
     lp = filtration.get_filter("lp_butterworth", 10, 12, use_float64=True,
-                               d0=3.0, order=2, ripple_db=1.0)
+                               d0=3.0, order=2, ripple=1.0)
     a = np.fft.ifft2(np.fft.fft2(log) * lp).real
     restored = float(f._resp_c0) * log + float(f._resp_c1) * a
     ref = np.exp2(restored)
@@ -3146,6 +3550,17 @@ def test_float64_as_float_rounding():
     rounded = f.apply(src, pad="reflect")
     assert raw.dtype == np.float64 and rounded.dtype == np.int64
     assert np.array_equal(rounded, np.floor(raw + 0.5).astype(np.int64))
+
+
+def test_float64_overflow_saturates_int64():
+    """float64-тракт: переполнение exp2 насыщается, а не даёт -2^63."""
+    src = np.full((8, 8), 10.0)
+    f = homomorphic_filter(lf_gain=40.0, hf_gain=40.0, d0=2.0,
+                           use_float64=True)
+    out = f.apply(src, pad="reflect")
+    limit = int(np.nextafter(float(np.iinfo(np.int64).max), 0.0))
+    assert out.dtype == np.int64
+    assert np.all(out == limit), f"получены значения {np.unique(out)}"
 
 
 def test_float64_constant_response_skips_fft():
@@ -3288,6 +3703,762 @@ def test_float64_processing_matches_mpfr():
     assert np.array_equal(
         processing.white_balance(rgb, uniform=0.6, use_float64=True, **kw),
         processing.white_balance(rgb, uniform=0.6, **kw))
+
+
+# Командная строка (cli.py)
+
+
+def _cli_run(argv):
+    # Запустить CLI в процессе: (код, stdout, stderr); SystemExit — код
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli_mod.main(argv)
+    except SystemExit as exc:
+        return exc.code, out.getvalue(), err.getvalue()
+    return code, out.getvalue(), err.getvalue()
+
+
+def _write_cli_frames(folder):
+    # Синтетические кадры 32x32: в оттенках серого gray.png и цветной color.png
+    rng = np.random.default_rng(101)
+    gray = rng.integers(10, 240, (32, 32)).astype(np.uint8)
+    color = rng.integers(10, 240, (32, 32, 3)).astype(np.uint8)
+    photo_mod.write_gray(os.path.join(folder, "gray.png"), gray)
+    photo_mod.write_rgb(os.path.join(folder, "color.png"), color)
+    return gray, color
+
+
+def test_cli_version():
+    """--version печатает версию пакета и выходит с кодом 0."""
+    code, out, _ = _cli_run(["--version"])
+    assert code == 0, f"--version: код {code}"
+    assert homomorphic.__version__ in out, out
+
+
+def test_cli_module_entry():
+    """python -m homomorphic --version работает как модуль."""
+    env = dict(os.environ)
+    src = os.path.join(_ROOT, "src")
+    env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-m", "homomorphic", "--version"],
+        capture_output=True, text=True, env=env, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert homomorphic.__version__ in proc.stdout
+
+
+def test_cli_info_no_filter():
+    """--info печатает размер, гистограмму, оценку и не пишет файлов."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        path = os.path.join(folder, "gray.png")
+        before = sorted(os.listdir(folder))
+        code, out, err = _cli_run([path, "--info"])
+        assert code == 0, err
+        assert "32 x 32" in out, out
+        assert "гистограмма" in out, out
+        assert "оценка времени" in out, out
+        assert "фильтр не запускался" in out, out
+        assert sorted(os.listdir(folder)) == before, "info создал файлы"
+
+
+def test_cli_bw_matches_library():
+    """CLI, изображение в оттенках серого: результат совпадает с процессом."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        src = os.path.join(folder, "gray.png")
+        dst = os.path.join(folder, "out.png")
+        code, out, err = _cli_run([
+            src, "-o", dst, "--use-float64", "--d0", "16", "--order", "3",
+        ])
+        assert code == 0, err
+        image = photo_mod.read_gray(src)
+        expected = photo_mod.photo_filter(
+            lf_gain=0.75, hf_gain=2.0, d0=16.0, order=3, pad="reflect",
+            use_float64=True,
+        ).process(image, bits=8, output="percentile")
+        got = photo_mod.read_gray(dst).astype(np.uint8)
+        assert np.array_equal(got, expected), "CLI разошёлся с библиотекой"
+
+
+def test_cli_color_modes_match_library():
+    """CLI цвет: rgb/ycbcr/rct совпадают с color_homomorphic_filter."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        src = os.path.join(folder, "color.png")
+        rgb = photo_mod.read_rgb(src)
+        for mode in ("rgb", "ycbcr", "rct"):
+            dst = os.path.join(folder, f"out_{mode}.png")
+            code, out, err = _cli_run([
+                src, "-o", dst, "--mode", mode, "--use-float64",
+                "--d0", "16",
+            ])
+            assert code == 0, f"{mode}: {err}"
+            output = ("percentile_ycbcr" if mode in ("ycbcr", "rct")
+                      else "percentile")
+            core = color_homomorphic_filter(
+                lf_filter="lp_butterworth", hf_filter="hp_butterworth",
+                lf_gain=0.75, hf_gain=2.0, d0=16.0, order=2,
+                pad="reflect", mode=mode, use_float64=True,
+            )
+            expected = photo_mod.photo_filter.to_uint8(
+                core.apply(rgb), output=output)
+            got = photo_mod.read_rgb(dst).astype(np.uint8)
+            assert np.array_equal(got, expected), mode
+
+
+def test_cli_folder_continues_on_broken():
+    """Папка: битый файл не останавливает обход, сводка и код 1."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        with open(os.path.join(folder, "broken.png"), "wb") as handle:
+            handle.write(b"not a png")
+        with open(os.path.join(folder, "notes.txt"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("x")
+        out_dir = os.path.join(folder, "out")
+        code, out, err = _cli_run([folder, "-o", out_dir, "--use-float64"])
+        assert code == 1, f"код {code}"
+        assert os.path.exists(
+            os.path.join(out_dir, "gray_processed.png"))
+        assert os.path.exists(
+            os.path.join(out_dir, "color_processed.png"))
+        assert "ошибок 1" in out, out
+        assert "broken.png" in err, err
+        assert not os.path.exists(
+            os.path.join(out_dir, "notes_processed.txt"))
+
+
+def test_cli_arg_errors():
+    """Ошибки аргументов: код 2 (неизвестный флаг, --bits, --d0,
+    nan/inf в числовых параметрах, нет входа)."""
+    for argv in (
+        ["--unknown"], ["--bits", "7", "x.png"],
+        ["x.png", "--d0", "abc"], [],
+        ["x.png", "--d0", "nan"], ["x.png", "--ripple", "nan"],
+        ["x.png", "--lf", "nan"], ["x.png", "--hf", "inf"],
+        ["x.png", "--gamma", "nan"], ["x.png", "--downscale", "nan"],
+    ):
+        code, out, err = _cli_run(argv)
+        assert code == 2, f"{argv}: код {code}"
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        gray = os.path.join(folder, "gray.png")
+        code, out, err = _cli_run([gray, "--mode", "rgb"])
+        assert code == 2, f"режим rgb для оттенков серого: код {code}"
+
+
+def test_cli_resize_and_downscale():
+    """--resize W и --downscale K меняют размер кадра."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        src = os.path.join(folder, "gray.png")
+        dst1 = os.path.join(folder, "r1.png")
+        code, out, err = _cli_run([
+            src, "-o", dst1, "--resize", "16", "--use-float64"])
+        assert code == 0, err
+        assert photo_mod.read_gray(dst1).shape == (16, 16)
+        dst2 = os.path.join(folder, "r2.png")
+        code, out, err = _cli_run([
+            src, "-o", dst2, "--downscale", "2", "--use-float64"])
+        assert code == 0, err
+        assert photo_mod.read_gray(dst2).shape == (16, 16)
+
+
+def test_cli_denoise_and_bits16():
+    """CLI: --denoise/--place, --bits 16 (вход 8-битный) и --output."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        src = os.path.join(folder, "color.png")
+        dst = os.path.join(folder, "d.png")
+        code, out, err = _cli_run([
+            src, "-o", dst, "--use-float64", "--denoise",
+            "--place", "before", "--output", "srgb",
+        ])
+        assert code == 0, err
+        assert photo_mod.read_rgb(dst).shape == (32, 32, 3)
+        dst16 = os.path.join(folder, "c16.png")
+        code, out, err = _cli_run([
+            src, "-o", dst16, "--bits", "16", "--use-float64",
+        ])
+        assert code == 0, err
+        got16 = photo_mod.read_rgb(dst16, bits=16)
+        assert got16.shape == (32, 32, 3), got16.shape
+        assert 0.0 <= got16.min() and got16.max() <= 65535.0
+
+
+def test_cli_denoise_method_adaptive_median():
+    """CLI: --denoise-method adaptive_median совпадает с библиотекой."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        src = os.path.join(folder, "gray.png")
+        dst = os.path.join(folder, "amf.png")
+        code, out, err = _cli_run([
+            src, "-o", dst, "--use-float64", "--d0", "16", "--denoise",
+            "--place", "after", "--denoise-method", "adaptive_median",
+            "--denoise-max-radius", "2",
+        ])
+        assert code == 0, err
+        image = photo_mod.read_gray(src)
+        expected = photo_mod.photo_filter(
+            lf_gain=0.75, hf_gain=2.0, d0=16.0, order=2, pad="reflect",
+            use_float64=True, denoise=True, filter_place="after",
+            denoise_method="adaptive_median", denoise_max_radius=2,
+        ).process(image, bits=8, output="percentile")
+        got = photo_mod.read_gray(dst).astype(np.uint8)
+        assert np.array_equal(got, expected), "CLI AMF разошёлся с библиотекой"
+        color = os.path.join(folder, "color.png")
+        dst_c = os.path.join(folder, "amf_c.png")
+        code, out, err = _cli_run([
+            color, "-o", dst_c, "--use-float64", "--d0", "16", "--denoise",
+            "--mode", "ycbcr", "--denoise-method", "adaptive_median",
+            "--denoise-max-radius", "2",
+        ])
+        assert code == 0, err
+        rgb = photo_mod.read_rgb(color)
+        core = color_homomorphic_filter(
+            lf_filter="lp_butterworth", hf_filter="hp_butterworth",
+            lf_gain=0.75, hf_gain=2.0, d0=16.0, order=2, pad="reflect",
+            mode="ycbcr", denoise=True, filter_place="after",
+            use_float64=True, denoise_method="adaptive_median",
+            denoise_max_radius=2,
+        )
+        expected_c = photo_mod.photo_filter.to_uint8(
+            core.apply(rgb), output="percentile_ycbcr")
+        got_c = photo_mod.read_rgb(dst_c).astype(np.uint8)
+        assert np.array_equal(got_c, expected_c), "CLI AMF ycbcr разошёлся"
+        code, out, err = _cli_run([
+            src, "--denoise", "--denoise-method", "adaptive_median",
+            "--denoise-max-radius", "0",
+        ])
+        assert code == 2, f"max-radius=0: код {code}"
+
+
+def test_cli_denoise_method_combination():
+    """CLI: --denoise-method bilateral+adaptive_median совпадает с API."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        src = os.path.join(folder, "gray.png")
+        dst = os.path.join(folder, "combo.png")
+        code, out, err = _cli_run([
+            src, "-o", dst, "--use-float64", "--d0", "16", "--denoise",
+            "--denoise-method", "bilateral+adaptive_median",
+            "--denoise-max-radius", "2",
+        ])
+        assert code == 0, err
+        image = photo_mod.read_gray(src)
+        expected = photo_mod.photo_filter(
+            lf_gain=0.75, hf_gain=2.0, d0=16.0, order=2, pad="reflect",
+            use_float64=True, denoise=True, filter_place="after",
+            denoise_method="bilateral+adaptive_median",
+            denoise_max_radius=2,
+        ).process(image, bits=8, output="percentile")
+        got = photo_mod.read_gray(dst).astype(np.uint8)
+        assert np.array_equal(got, expected), "CLI combo разошёлся"
+        code, out, err = _cli_run([
+            src, "--denoise", "--denoise-method", "bilateral+nlm",
+        ])
+        assert code == 2, f"неизвестный метод: код {code}"
+
+
+def test_cli_chebyshev_window_ripple():
+    """CLI: chebyshev1 + --ripple + --window hann передаются в фильтр."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        src = os.path.join(folder, "gray.png")
+        dst = os.path.join(folder, "ch.png")
+        code, out, err = _cli_run([
+            src, "-o", dst, "--filter", "chebyshev1", "--ripple", "1",
+            "--window", "hann", "--use-float64", "--d0", "16",
+        ])
+        assert code == 0, err
+        image = photo_mod.read_gray(src)
+        expected = photo_mod.photo_filter(
+            lf_filter="lp_chebyshev1", hf_filter="hp_chebyshev1",
+            lf_gain=0.75, hf_gain=2.0, d0=16.0, order=2,
+            pad="reflect", window="hann", use_float64=True,
+            ripple=1.0,
+        ).process(image, bits=8, output="percentile")
+        assert np.array_equal(photo_mod.read_gray(dst).astype(np.uint8),
+                              expected), "ripple/window не дошли"
+
+
+def test_cli_wb_matches_library():
+    """CLI --wb совпадает с processing.white_balance."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        src = os.path.join(folder, "color.png")
+        dst = os.path.join(folder, "wb.png")
+        code, out, err = _cli_run([
+            src, "-o", dst, "--wb", "--use-float64", "--d0", "16",
+        ])
+        assert code == 0, err
+        rgb = photo_mod.read_rgb(src)
+        expected = photo_mod.photo_filter.to_uint8(
+            processing.white_balance(
+                rgb, hf_gain=2.0, lf_filter="lp_butterworth",
+                hf_filter="hp_butterworth", d0=16.0, order=2,
+                pad="reflect", window=None, use_float64=True,
+                ripple=1.0,
+            ))
+        got = photo_mod.read_rgb(dst).astype(np.uint8)
+        assert np.array_equal(got, expected), "CLI --wb разошёлся"
+
+
+def test_cli_transform_dct():
+    """CLI --transform dct совпадает с API; неизвестный базис — код 2."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        src = os.path.join(folder, "gray.png")
+        dst = os.path.join(folder, "dct.png")
+        code, out, err = _cli_run([
+            src, "-o", dst, "--use-float64", "--d0", "16",
+            "--transform", "dct",
+        ])
+        assert code == 0, err
+        image = photo_mod.read_gray(src)
+        expected = photo_mod.photo_filter(
+            lf_gain=0.75, hf_gain=2.0, d0=16.0, order=2, pad="reflect",
+            use_float64=True, transform="dct",
+        ).process(image, bits=8, output="percentile")
+        assert np.array_equal(photo_mod.read_gray(dst).astype(np.uint8),
+                              expected), "CLI --transform dct разошёлся"
+        color_src = os.path.join(folder, "color.png")
+        color_dst = os.path.join(folder, "dct_color.png")
+        code, out, err = _cli_run([
+            color_src, "-o", color_dst, "--use-float64", "--d0", "16",
+            "--mode", "ycbcr", "--transform", "dct",
+        ])
+        assert code == 0, err
+        rgb = photo_mod.read_rgb(color_src)
+        expected = photo_mod.photo_filter.to_uint8(
+            color_homomorphic_filter(
+                lf_gain=0.75, hf_gain=2.0, d0=16.0, order=2,
+                pad="reflect", use_float64=True, mode="ycbcr",
+                transform="dct",
+            ).apply(rgb), output="percentile_ycbcr")
+        assert np.array_equal(
+            photo_mod.read_rgb(color_dst).astype(np.uint8),
+            expected), "CLI --transform dct (ycbcr)"
+        code, out, err = _cli_run([src, "--transform", "wavelet"])
+        assert code == 2, f"неизвестный базис: код {code}"
+
+
+def test_cli_rgba_alpha_scale_on_bits_change():
+    """CLI RGBA: альфа пересчитывается при смене разрядности 8 <-> 16."""
+    with tempfile.TemporaryDirectory() as folder:
+        src = os.path.join(folder, "rgba.png")
+        rgba = np.zeros((32, 32, 4), dtype=np.uint8)
+        rgba[..., :3] = 120
+        rgba[..., 3] = 128
+        photo_mod.write_rgb(src, rgba)
+        dst16 = os.path.join(folder, "rgba16.png")
+        code, out, err = _cli_run([
+            src, "-o", dst16, "--bits", "16", "--use-float64", "--d0", "16",
+        ])
+        assert code == 0, err
+        got16 = photo_mod.read_rgb(dst16, bits=16)
+        assert got16.shape == (32, 32, 4), got16.shape
+        assert np.all(got16[..., 3] == 128 * 257), \
+            f"альфа не пересчитана в 16 бит: {np.unique(got16[..., 3])}"
+        dst8 = os.path.join(folder, "rgba8.png")
+        code, out, err = _cli_run([
+            dst16, "-o", dst8, "--bits", "8", "--use-float64", "--d0", "16",
+        ])
+        assert code == 0, err
+        got8 = photo_mod.read_rgb(dst8)
+        assert got8.shape == (32, 32, 4), got8.shape
+        assert np.all(got8[..., 3] == 128), \
+            f"альфа не пересчитана в 8 бит: {np.unique(got8[..., 3])}"
+
+
+def test_cli_16bit_input_and_denoise_before():
+    """CLI: 16-битный вход (серый и цветной) с --denoise --place before."""
+    with tempfile.TemporaryDirectory() as folder:
+        ramp = np.linspace(0, 65535, 32 * 32).reshape(32, 32).astype(
+            np.uint16)
+        gray = os.path.join(folder, "g16.png")
+        photo_mod.write_gray(gray, ramp, bits=16)
+        dst = os.path.join(folder, "g16_out.png")
+        code, out, err = _cli_run([
+            gray, "-o", dst, "--use-float64", "--d0", "16", "--bits", "16",
+            "--denoise", "--place", "before", "--output", "percentile",
+        ])
+        assert code == 0, err
+        got = photo_mod.read_gray(dst, bits=16)
+        assert got.shape == (32, 32), got.shape
+        assert 0.0 <= got.min() and got.max() <= 65535.0
+
+        color = os.path.join(folder, "c16.png")
+        rgb16 = np.stack([ramp, ramp, ramp], axis=2)
+        photo_mod.write_rgb(color, rgb16, bits=16)
+        dst_c = os.path.join(folder, "c16_out.png")
+        code, out, err = _cli_run([
+            color, "-o", dst_c, "--use-float64", "--d0", "16", "--bits", "16",
+            "--denoise", "--place", "before",
+        ])
+        assert code == 0, err
+        got_c = photo_mod.read_rgb(dst_c, bits=16)
+        assert got_c.shape == (32, 32, 3), got_c.shape
+        assert 0.0 <= got_c.min() and got_c.max() <= 65535.0
+
+
+def test_cli_info_rejects_bad_mode_and_gamma():
+    """CLI --info проверяет режим; --gamma/--low/--high валидируются."""
+    with tempfile.TemporaryDirectory() as folder:
+        _write_cli_frames(folder)
+        color = os.path.join(folder, "color.png")
+        gray = os.path.join(folder, "gray.png")
+        code, out, err = _cli_run([color, "--info", "--mode", "bw"])
+        assert code == 2, f"--info --mode bw для цвета: код {code}"
+        code, out, err = _cli_run([gray, "--info", "--mode", "rgb"])
+        assert code == 2, f"--info --mode rgb для серого: код {code}"
+        code, out, err = _cli_run([color, "--info"])
+        assert code == 0, err
+        for argv in (
+            [gray, "--output", "gamma", "--gamma", "0"],
+            [gray, "--low", "60", "--high", "40"],
+            [gray, "--low", "-1"],
+        ):
+            code, out, err = _cli_run(argv)
+            assert code == 2, f"{argv}: код {code}"
+
+
+def test_console_setup_importable():
+    """cli.setup_console общая для CLI и тестов, вызывается без ошибок."""
+    from homomorphic.cli import setup_console
+    setup_console()
+
+
+def test_ripple_threaded_in_wrappers():
+    """ripple доходит до homomorphic_filter в обёртках."""
+    rgb = np.random.default_rng(33).uniform(1, 255, (16, 16, 3))
+    f = photo_mod.photo_filter(
+        lf_filter="lp_chebyshev1", hf_filter="hp_chebyshev1",
+        ripple=3.0, use_float64=True)
+    assert f._filter._filter_params["ripple"] == 3.0
+    c = color_homomorphic_filter(
+        lf_filter="lp_chebyshev1", hf_filter="hp_chebyshev1",
+        ripple=3.0, use_float64=True)
+    assert c._ripple == 3.0
+    a = processing.make_E(
+        rgb, mode="neutral", lf_filter="lp_chebyshev1",
+        hf_filter="hp_chebyshev1", ripple=1.0, use_float64=True)
+    b = processing.make_E(
+        rgb, mode="neutral", lf_filter="lp_chebyshev1",
+        hf_filter="hp_chebyshev1", ripple=3.0, use_float64=True)
+    assert not np.array_equal(a, b), "ripple не влияет на make_E"
+
+
+# ДКП (transform="dct") — второй частотный базис
+
+def _dct_naive(x, inverse=False):
+    # Эталон ДКП-II/III по определению (независимо от кода фильтра)
+    arr = np.asarray([float(v) for v in x], dtype=np.float64)
+    n = arr.size
+    k = np.arange(n, dtype=np.float64)[:, None]
+    j = np.arange(n, dtype=np.float64)[None, :]
+    c = np.where(np.arange(n) == 0, np.sqrt(1.0 / n), np.sqrt(2.0 / n))
+    mat = c[:, None] * np.cos(np.pi * k * (2 * j + 1) / (2 * n))
+    return mat.T @ arr if inverse else mat @ arr
+
+
+def test_dct_matches_naive_cosine():
+    """ДКП-II/III совпадает с определением (косинусы) на разных длинах."""
+    rng = np.random.default_rng(101)
+    for n in (8, 16, 6, 10):
+        x = rng.uniform(1.0, 255.0, n)
+        got = np.array([float(v.real) for v in
+                        _dct_1d([mpfr(float(v)) for v in x])])
+        ref = _dct_naive(x)
+        assert np.abs(got - ref).max() < 1e-10, f"n={n}: прямое ДКП"
+        got_inv = np.array([float(v.real) for v in
+                            _dct_1d([mpfr(float(v)) for v in ref],
+                                    inverse=True)])
+        assert np.abs(got_inv - x).max() < 1e-10, f"n={n}: обратное ДКП"
+
+
+def test_dct_via_fft_matches_direct():
+    """Схема Махоула (БПФ длины 2n) совпадает с наивной матрицей."""
+    rng = np.random.default_rng(102)
+    for n in (4, 8, 16):
+        x = [mpfr(float(v)) for v in rng.uniform(1.0, 255.0, n)]
+        fast = _dct_1d(x)
+        direct = _dct_1d_direct(x)
+        diff = max(abs(a - b) for a, b in zip(fast, direct))
+        assert diff < mpfr("1e-20"), f"n={n}: расхождение {float(diff)}"
+
+
+def test_dct_2d_separable():
+    """2D ДКП = ДКП строк, затем столбцов; совпадает с C·A·Cᵀ."""
+    rng = np.random.default_rng(103)
+    src = rng.uniform(1.0, 255.0, (8, 8))
+    data = [[mpfr(float(v)) for v in row] for row in src.tolist()]
+    got = _real(_dct_2d(data))
+    mat = np.array([[float(c) for c in row] for row in _dct_matrix(8)])
+    ref = mat @ src @ mat.T
+    assert np.abs(got - ref).max() < 1e-10, "MPFR: C·A·Cᵀ"
+    rows = np.array([_dct_naive(row) for row in src])
+    sep = np.array([_dct_naive(col) for col in rows.T]).T
+    assert np.abs(got - sep).max() < 1e-10, "MPFR: сепарабельность"
+    f64 = _dct_2d(src, use_float64=True)
+    assert np.abs(f64 - got).max() < 1e-10, "float64 vs MPFR"
+    assert np.abs(_dct_2d(f64, inverse=True, use_float64=True)
+                  - src).max() < 1e-10
+    # не-степень двойки: float64 идёт через np.fft длины 2n
+    src2 = rng.uniform(1.0, 255.0, (6, 10))
+    got2 = _dct_2d(src2, use_float64=True)
+    rows2 = np.array([_dct_naive(row) for row in src2])
+    sep2 = np.array([_dct_naive(col) for col in rows2.T]).T
+    assert np.abs(got2 - sep2).max() < 1e-10, "float64: сепарабельность"
+    assert np.abs(_dct_2d(got2, inverse=True, use_float64=True)
+                  - src2).max() < 1e-10
+
+
+def test_dct_roundtrip_is_identity():
+    """ОДКП(ДКП(x)) = x для степеней двойки и произвольных длин."""
+    rng = np.random.default_rng(104)
+    for shape in ((8, 8), (16, 12), (6, 10)):
+        src = rng.uniform(1.0, 255.0, shape)
+        data = [[mpfr(float(v)) for v in row] for row in src.tolist()]
+        back = _real(_dct_2d(_dct_2d(data), inverse=True))
+        assert np.abs(back - src).max() < 1e-12, f"MPFR {shape}"
+        back64 = _dct_2d(_dct_2d(src, use_float64=True),
+                         inverse=True, use_float64=True)
+        assert np.abs(back64 - src).max() < 1e-12, f"float64 {shape}"
+
+
+def test_dct_orthonormal():
+    """CᵀC = CCᵀ = I и равенство Парсеваля ||X||² = ||x||²."""
+    rng = np.random.default_rng(105)
+    for n in (4, 8, 12):
+        mat = np.array([[float(c) for c in row]
+                        for row in _dct_matrix(n)])
+        eye = np.eye(n)
+        assert np.abs(mat.T @ mat - eye).max() < 1e-12, f"n={n}: CᵀC"
+        assert np.abs(mat @ mat.T - eye).max() < 1e-12, f"n={n}: CCᵀ"
+        x = rng.uniform(1.0, 255.0, n)
+        got = _dct_naive(x)
+        energy = float(np.dot(x, x))
+        assert abs(np.dot(got, got) - energy) < 1e-8 * energy, \
+            f"n={n}: Парсеваль"
+    src = rng.uniform(1.0, 255.0, (8, 12))
+    got = _dct_2d(src, use_float64=True)
+    energy = float(np.sum(src * src))
+    assert abs(np.sum(got * got) - energy) < 1e-8 * energy, "Парсеваль 2D"
+
+
+def test_dct_is_linear():
+    """ДКП линейно: DCT(a·x + b·y) = a·DCT(x) + b·DCT(y)."""
+    rng = np.random.default_rng(106)
+    x = [mpfr(float(v)) for v in rng.uniform(1.0, 255.0, 8)]
+    y = [mpfr(float(v)) for v in rng.uniform(1.0, 255.0, 8)]
+    a, b = mpfr("1.7"), mpfr("-0.3")
+    left = _dct_1d([a * xi + b * yi for xi, yi in zip(x, y)])
+    dx, dy = _dct_1d(x), _dct_1d(y)
+    right = [a * p + b * q for p, q in zip(dx, dy)]
+    assert max(abs(u - v) for u, v in zip(left, right)) < mpfr("1e-20")
+    xf = rng.uniform(1.0, 255.0, (8, 8))
+    yf = rng.uniform(1.0, 255.0, (8, 8))
+    left_f = _dct_2d(1.7 * xf - 0.3 * yf, use_float64=True)
+    right_f = (1.7 * _dct_2d(xf, use_float64=True)
+               - 0.3 * _dct_2d(yf, use_float64=True))
+    assert np.abs(left_f - right_f).max() < 1e-10
+
+
+def test_dct_grid_matches_half_bin():
+    """Сетка ДКП: D = 0.5·sqrt(u²+v²), d0 остаётся в бинах БПФ."""
+    for use_f64 in (False, True):
+        h_fft = filtration.get_filter("lp_butterworth", 8, 8, d0=2.0,
+                                      order=2, use_float64=use_f64)
+        h_dct = filtration.get_filter("lp_butterworth", 8, 8, d0=2.0,
+                                      order=2, use_float64=use_f64,
+                                      grid="dct")
+        if not use_f64:
+            h_fft, h_dct = _real(h_fft), _real(h_dct)
+        assert abs(h_fft[4, 0] - 1.0 / 17.0) < 1e-12, "БПФ: D=4"
+        assert abs(h_dct[4, 0] - 0.5) < 1e-12, "ДКП: D=2"
+        assert abs(h_dct[2, 0] - 16.0 / 17.0) < 1e-12, "ДКП: D=1"
+        assert not np.allclose(h_fft, h_dct), "сетки совпали"
+
+
+def test_dct_pad_none_is_even_symmetric():
+    """
+    ДКП-II — неявное чётное продолжение относительно полуцелой точки:
+    DCT(x[::-1])[k] = (-1)^k·DCT(x)[k]; pad=None не цикличен, а совпадает
+    с прямым расчётом в ДКП-базисе.
+    """
+    rng = np.random.default_rng(107)
+    x = rng.uniform(1.0, 255.0, 8)
+    signs = np.where(np.arange(8) % 2 == 0, 1.0, -1.0)
+    fwd = _dct_2d(x[None, :], use_float64=True)[0]
+    rev = _dct_2d(x[::-1][None, :], use_float64=True)[0]
+    assert np.abs(rev - signs * fwd).max() < 1e-10, "float64: симметрия"
+    xm = [mpfr(float(v)) for v in x]
+    fwd_m = np.array([float(v.real) for v in _dct_1d(xm)])
+    rev_m = np.array([float(v.real) for v in _dct_1d(xm[::-1])])
+    assert np.abs(rev_m - signs * fwd_m).max() < 1e-10, "MPFR: симметрия"
+    src = rng.uniform(1.0, 255.0, (10, 12))
+    f = homomorphic_filter("lp_butterworth", "hp_butterworth", 0.75, 2.0,
+                           d0=3.0, order=2, use_float64=True,
+                           transform="dct")
+    got = f.apply(src, pad=None, as_float=True)
+    log = np.log2(src)
+    lp = filtration.get_filter("lp_butterworth", 10, 12, d0=3.0, order=2,
+                               use_float64=True, grid="dct")
+    a = _dct_2d(_dct_2d(log, use_float64=True) * lp,
+                inverse=True, use_float64=True)
+    ref = np.exp2(float(f._resp_c0) * log + float(f._resp_c1) * a)
+    assert np.abs(got - ref).max() < 1e-9, "pad=None в ДКП разошёлся"
+
+
+def test_dct_unity_gain_is_transparent():
+    """Единичное усиление с ДКП не искажает кадр (MPFR и float64)."""
+    src = np.random.default_rng(108).integers(1, 256, (12, 20))
+    src = src.astype(np.float64)
+    for use_f64 in (False, True):
+        for pad in (None, "zero", "reflect"):
+            got = _filter(1.0, 1.0, d0=4.0, use_float64=use_f64,
+                          transform="dct").apply(src, pad=pad)
+            assert np.array_equal(got, src.astype(np.int64)), \
+                f"float64={use_f64}, pad={pad}"
+
+
+def test_dct_split_matches_two_applies():
+    """split в ДКП-базисе совпадает с двумя проходами apply."""
+    ch = _split_frame()
+    for use_f64 in (False, True):
+        f = homomorphic_filter("lp_gaussian", "hp_gaussian", d0=8.0,
+                               use_float64=use_f64, transform="dct")
+        e_new, r_new = f.split(ch, pad="reflect")
+        e_ref = homomorphic_filter(
+            "lp_gaussian", "hp_gaussian", lf_gain=1.0, hf_gain=0.0,
+            d0=8.0, use_float64=use_f64, transform="dct"
+        ).apply(ch, pad="reflect", as_float=True)
+        r_ref = homomorphic_filter(
+            "lp_gaussian", "hp_gaussian", lf_gain=0.0, hf_gain=1.0,
+            d0=8.0, use_float64=use_f64, transform="dct"
+        ).apply(ch, pad="reflect", as_float=True)
+        assert e_new.shape == ch.shape and r_new.shape == ch.shape
+        assert np.abs(e_new - e_ref).max() < 1e-9, \
+            f"E float64={use_f64}"
+        assert np.abs(r_new - r_ref).max() < 1e-9, \
+            f"R float64={use_f64}"
+
+
+def test_dct_split_preserves_product():
+    """Модель I = E·R в ДКП-базисе: E·R восстанавливает кадр."""
+    ch = _split_frame()
+    for use_f64 in (False, True):
+        f = homomorphic_filter("lp_gaussian", "hp_gaussian", d0=8.0,
+                               use_float64=use_f64, transform="dct")
+        e_map, r_map = f.split(ch, pad="reflect")
+        err = np.abs(e_map * r_map - ch)
+        assert err.max() < 1e-6, f"float64={use_f64}: max {err.max()}"
+
+
+def test_dct_float64_matches_mpfr():
+    """float64-тракт ДКП согласован с MPFR (степень двойки и нет)."""
+    rng = np.random.default_rng(109)
+    for shape in ((16, 16), (12, 12), (10, 12)):
+        src = rng.uniform(1.0, 255.0, shape)
+        f64 = homomorphic_filter("lp_butterworth", "hp_butterworth",
+                                 0.75, 2.0, d0=4.0, order=2,
+                                 use_float64=True, transform="dct")
+        fmp = homomorphic_filter("lp_butterworth", "hp_butterworth",
+                                 0.75, 2.0, d0=4.0, order=2,
+                                 transform="dct")
+        got = f64.apply(src, pad="reflect")
+        ref = fmp.apply(src, pad="reflect")
+        assert got.dtype == np.int64 and np.array_equal(got, ref), \
+            f"{shape}: int64"
+        diff = np.abs(f64.apply(src, pad="reflect", as_float=True)
+                      - fmp.apply(src, pad="reflect", as_float=True)).max()
+        assert diff < 1e-9, f"{shape}: as_float {diff}"
+
+
+def test_dct_mpfr_pad_none_warns_on_non_power_of_two():
+    """MPFR + ДКП + pad=None на не-степени двойки: наивное ДКП O(n²)."""
+    src = np.random.default_rng(110).uniform(1, 255, (10, 12))
+    f = _filter(0.75, 2.0, d0=3.0, transform="dct")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        f.apply(src, pad=None)
+    assert any(
+        issubclass(w.category, UserWarning) and "ДКП" in str(w.message)
+        for w in caught), "предупреждение о наивном ДКП не выдано"
+    f64 = _filter(0.75, 2.0, d0=3.0, transform="dct", use_float64=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        f64.apply(src, pad=None)
+    assert not caught, "float64-ДКП не должен предупреждать"
+
+
+def test_dct_constant_response_skips_transform():
+    """Постоянная АЧХ (lf_gain = hf_gain) с ДКП не считает преобразование."""
+    src = np.random.default_rng(111).integers(1, 256, (16, 16))
+    src = src.astype(np.float64)
+    for use_f64 in (False, True):
+        f = _filter(1.0, 1.0, d0=4.0, use_float64=use_f64,
+                    transform="dct")
+        got = f.apply(src, pad="reflect")
+        assert np.array_equal(got, src.astype(np.int64))
+        assert not f._lp_cache and not f._lp_cache_f64, \
+            "АЧХ посчитана при c1 = 0"
+
+
+def test_dct_invalid_transform_rejected():
+    """Неизвестный базис отклоняется во всех точках входа."""
+    assert _raises(ValueError, homomorphic_filter, transform="wavelet")
+    assert _raises(ValueError, filtration.get_filter, "lp_butterworth",
+                   8, 8, grid="wavelet")
+    assert _raises(ValueError, color_homomorphic_filter,
+                   transform="wavelet")
+    assert _raises(ValueError, photo_mod.photo_filter, transform="wavelet")
+
+
+def test_dct_threaded_in_wrappers():
+    """transform доходит до фильтра в обёртках и меняет результат."""
+    rgb = np.random.default_rng(112).uniform(1, 255, (16, 16, 3))
+    p = photo_mod.photo_filter(lf_gain=0.75, hf_gain=2.0, d0=4.0,
+                               use_float64=True, transform="dct")
+    assert p._filter._transform == "dct"
+    c = color_homomorphic_filter(lf_gain=0.75, hf_gain=2.0, d0=4.0,
+                                 pad="reflect", use_float64=True,
+                                 transform="dct")
+    assert c._transform == "dct"
+    assert c._filters[(0.75, 2.0)]._transform == "dct"
+    for mode in ("rgb", "ycbcr", "rct"):
+        out_dct = color_homomorphic_filter(
+            lf_gain=0.75, hf_gain=2.0, d0=4.0, pad="reflect", mode=mode,
+            use_float64=True, transform="dct").apply(rgb)
+        out_fft = color_homomorphic_filter(
+            lf_gain=0.75, hf_gain=2.0, d0=4.0, pad="reflect", mode=mode,
+            use_float64=True).apply(rgb)
+        assert out_dct.shape == rgb.shape
+        assert not np.array_equal(out_dct, out_fft), f"{mode}: dct == fft"
+    calls = (
+        lambda tr: processing.make_E(rgb, mode="neutral", d0=4.0,
+                                     use_float64=True, transform=tr),
+        lambda tr: processing.white_balance(rgb, uniform=0.8, d0=4.0,
+                                            use_float64=True, transform=tr),
+        lambda tr: processing.shift_temperature(rgb, 0.05, d0=4.0,
+                                                use_float64=True,
+                                                transform=tr),
+    )
+    for call in calls:
+        a, b = call("dct"), call("fft")
+        assert a.shape == rgb.shape
+        assert not np.array_equal(a, b), "transform не дошёл"
+
+
+def test_transform_default_is_fft():
+    """По умолчанию базис БПФ во всех входах."""
+    assert homomorphic_filter()._transform == "fft"
+    assert photo_mod.photo_filter()._filter._transform == "fft"
+    assert color_homomorphic_filter()._transform == "fft"
 
 
 # Запуск без pytest

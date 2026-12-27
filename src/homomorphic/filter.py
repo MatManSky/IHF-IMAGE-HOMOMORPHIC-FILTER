@@ -13,8 +13,9 @@
      7. Компенсация: пикселы, поднятые до MIN_VALUE перед log2,
          обнуляются на выходе
 
-При use_float64=True тракт считается в float64 (numpy);
-pad=None пока допустим только для этого режима.
+При use_float64=True тракт считается в float64 (numpy), pad=None
+работает быстро для любых размеров; в MPFR-тракте pad=None на
+не-степени двойки — прямое ДПФ O(n²) с предупреждением.
 
 Ссылки:
  1. Гонсалес Р. Цифровая обработка изображений / Р. Гонсалес, Р. Вудс. М.:
@@ -40,7 +41,8 @@ from . import filtration
 # Точность: 256 бит ~ 80 десятичных знаков
 _PRECISION_BITS = 256
 
-# Нижняя граница яркости, чтобы log2(x<0) превращался в log2(MIN_VALUE).
+# Нижняя граница яркости: неположительные пикселы (v <= 0) перед log2
+# поднимаются до MIN_VALUE и обнуляются на выходе.
 MIN_VALUE = 1.0
 
 
@@ -110,7 +112,7 @@ def _bitrev_swaps(n: int) -> list:
 
 def _dft_1d(x: list, inverse: bool = False) -> list:
     """
-    Одномерное дескретное преобразование Фурье:
+    Одномерное дискретное преобразование Фурье:
     X[k] = sum_j x[j] * exp(±2*pi*i*j*k/n)
     """
     n = len(x)
@@ -190,6 +192,171 @@ def _fft_2d(data: list, inverse: bool = False) -> list:
         result = [[cell * scale for cell in row] for row in result]
 
     return result
+
+
+# Допустимые базисы частотного преобразования
+TRANSFORMS = ("fft", "dct")
+
+
+def _validate_transform(transform: str) -> None:
+    # Проверка базиса: БПФ (по умолчанию) или ДКП
+    if transform not in TRANSFORMS:
+        raise ValueError(
+            f"Неизвестный базис преобразования: '{transform}'. "
+            f"Доступные: {TRANSFORMS}."
+        )
+
+
+# Кэши ДКП
+_COS_CACHE: dict = {}           # n -> матрица косинусов C (mpfr)
+_DCT_SCALE_CACHE: dict = {}     # (n, float64) -> масштабы c[k]
+_DCT_TWIDDLE_CACHE: dict = {}   # (n, sign) -> exp(sign*i*pi*k/(2n))
+
+
+def _is_power_of_two(n: int) -> bool:
+    # Степень двойки (в т.ч. 1): нужна для быстрого счёта через БПФ
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _dct_scales(n: int, use_float64: bool = False):
+    # Масштабы ортонормированного DCT-II: c[0] = sqrt(1/n),
+    # c[k] = sqrt(2/n) при k > 0 (mpfr-список или float64-массив)
+    key = (n, use_float64)
+    scales = _DCT_SCALE_CACHE.get(key)
+    if scales is None:
+        if use_float64:
+            scales = np.full(n, np.sqrt(2.0 / n), dtype=np.float64)
+            scales[0] = np.sqrt(1.0 / n)
+        else:
+            c0 = gmpy2.sqrt(mpfr(1) / n)
+            ck = gmpy2.sqrt(mpfr(2) / n)
+            scales = [c0] + [ck] * (n - 1)
+        _DCT_SCALE_CACHE[key] = scales
+    return scales
+
+
+def _dct_matrix(n: int) -> list:
+    # Матрица ортонормированного DCT-II: C[k][j] = c[k]·cos(...)
+    matrix = _COS_CACHE.get(n)
+    if matrix is None:
+        pi = gmpy2.const_pi()
+        scales = _dct_scales(n)
+        matrix = []
+        for k in range(n):
+            c = scales[k]
+            row = [c * gmpy2.cos(pi * k * (2 * j + 1) / (2 * n))
+                   for j in range(n)]
+            matrix.append(row)
+        _COS_CACHE[n] = matrix
+    return matrix
+
+
+def _dct_twiddle(n: int, sign: int) -> list:
+    # Множители exp(sign*i*pi*k/(2n)), k = 0..n-1
+    key = (n, sign)
+    table = _DCT_TWIDDLE_CACHE.get(key)
+    if table is None:
+        pi = gmpy2.const_pi()
+        ang = sign * pi / (2 * n)
+        table = [mpc(gmpy2.cos(ang * k), gmpy2.sin(ang * k))
+                 for k in range(n)]
+        _DCT_TWIDDLE_CACHE[key] = table
+    return table
+
+
+def _dct_1d_direct(x: list, inverse: bool = False) -> list:
+    # прямое ДКП по матрице косинусов: X = C·x или x = Cᵀ·X
+    n = len(x)
+    matrix = _dct_matrix(n)
+    if inverse:
+        out = []
+        for j in range(n):
+            s = mpfr(0)
+            for k in range(n):
+                s += matrix[k][j] * x[k]
+            out.append(s)
+        return out
+    out = []
+    for k in range(n):
+        row = matrix[k]
+        s = mpfr(0)
+        for j in range(n):
+            s += row[j] * x[j]
+        out.append(s)
+    return out
+
+
+def _dct_1d(x, inverse: bool = False, use_float64: bool = False,
+            axis: int = -1):
+    """
+    Одномерное ортонормированное ДКП-II (inverse=False) / ДКП-III
+    (inverse=True) вдоль оси axis.
+
+    Схема Махоула (Makhoul, 1980): y = [x, x[::-1]], F = FFT_2n(y),
+        X[k] = Re(exp(-i·pi·k/(2n))·F[k])·c[k]/2,
+        A[k] = c[k]·X[k]·exp(+i·pi·k/(2n)), k < n,
+        x = Re(IFFT_2n(A))[:n] (ненормированное ОБПФ даёт множитель 2n).
+
+    float64 (x — numpy-массив): np.fft.fft/ifft длины 2n, любые n;
+    MPFR (x — список mpfr): то же через _fft_1d для длины-степени
+    двойки, иначе — наивная матрица косинусов (_dct_1d_direct).
+    """
+    if use_float64:
+        data = np.asarray(x, dtype=np.float64)
+        n = data.shape[axis]
+        scales = _dct_scales(n, True)
+        k = np.arange(n, dtype=np.float64)
+        moved = np.moveaxis(data, axis, -1)
+        if inverse:
+            a = np.zeros(moved.shape[:-1] + (2 * n,),
+                         dtype=np.complex128)
+            a[..., :n] = (scales * np.exp(1j * np.pi * k / (2 * n))) * moved
+            back = np.fft.ifft(a, axis=-1)[..., :n].real * (2 * n)
+            return np.moveaxis(back, -1, axis)
+        y = np.concatenate([moved, moved[..., ::-1]], axis=-1)
+        f = np.fft.fft(y, axis=-1)[..., :n]
+        tw = np.exp(-1j * np.pi * k / (2 * n))
+        out = (f * tw).real * (scales / 2.0)
+        return np.moveaxis(out, -1, axis)
+    n = len(x)
+    if not _is_power_of_two(n):
+        return _dct_1d_direct(x, inverse)
+    scales = _dct_scales(n)
+    if inverse:
+        tw = _dct_twiddle(n, 1)
+        a = [c * v * t for c, v, t in zip(scales, x, tw)]
+        a.extend([mpc(0)] * n)
+        back = _fft_1d(a, inverse=True)
+        return [v.real for v in back[:n]]
+    y = list(x) + list(reversed(x))
+    f = _fft_1d(y, inverse=False)
+    tw = _dct_twiddle(n, -1)
+    return [(fv * t).real * c / 2 for fv, t, c in zip(f, tw, scales)]
+
+
+def _dct_2d(data, inverse: bool = False, use_float64: bool = False):
+    """
+    Двумерное ортонормированное ДКП-II (inverse=False) / ДКП-III
+    (inverse=True): строки, затем столбцы.
+    """
+    if use_float64:
+        out = _dct_1d(data, inverse, True, axis=-1)
+        return _dct_1d(out, inverse, True, axis=0)
+    tmp = [_dct_1d(row, inverse) for row in data]
+    cols = [_dct_1d(col, inverse) for col in zip(*tmp)]
+    return [list(row) for row in zip(*cols)]
+
+
+def _transform_2d(data, inverse: bool = False, use_float64: bool = False,
+                  transform: str = "fft"):
+    # Прямое (inverse=False) или обратное 2D-преобразование:
+    # БПФ (radix-2 в MPFR, np.fft в float64) или ДКП-II/III
+    if transform == "dct":
+        return _dct_2d(data, inverse, use_float64)
+    if use_float64:
+        return np.fft.ifft2(data) if inverse else np.fft.fft2(data)
+    return _fft_2d(data, inverse=inverse)
+
 
 _WINDOW_FLOOR = mpfr(0.05) # Нижний предел окна
 
@@ -365,8 +532,16 @@ class homomorphic_filter:
     В MPFR-тракте pad=None на не-степени двойки уходит в прямое ДПФ
     O(n²) и выдаёт предупреждение.
 
-    Если кадр приходит и уходит в MPFR (цвет в YCbCr),
-    применяется apply_mpfr: без промежуточных округлений.
+    transform="fft" (по умолчанию) — фильтрация через БПФ (radix-2 в
+    MPFR, numpy pocketfft в float64); transform="dct" — через
+    ортонормированное ДКП-II (ДКП-III как обратное): в MPFR для
+    длины-степени двойки — схема Махоула через БПФ длины 2n, иначе
+    прямая матрица косинусов; в float64 — схема Махоула через
+    np.fft.fft длины 2n для любых размеров. Частотная сетка ДКП:
+    du = u/2, dv = v/2 (d0 остаётся в бинах БПФ).
+
+    Матрица mpfr-значений проходит весь тракт в MPFR без промежуточных
+    округлений (apply и split).
     """
 
     def __init__(
@@ -377,9 +552,13 @@ class homomorphic_filter:
         hf_gain: float = 1.0,
         d0: float = filtration.D0_DEFAULT,
         order: int = filtration.ORDER_DEFAULT,
-        ripple_db: float = filtration.RIPPLE_DB_DEFAULT,
+        ripple: float = filtration.RIPPLE_DEFAULT,
         use_float64: bool = False,
+        transform: str = "fft",
     ):
+        _validate_transform(transform)
+        # Параметры частотной сетки: проверяются сразу, а не при apply
+        filtration._validate_filter_params(d0, order, ripple)
         # Пара ФНЧ и ФВЧ должна быть согласована
         if not (
             (
@@ -398,14 +577,24 @@ class homomorphic_filter:
             )
         self._lf_filter = lf_filter
         self._hf_filter = hf_filter
-        self._lf_gain = mpfr(lf_gain) # множитель НЧ-части: <1 ослабляет свет
-        self._hf_gain = mpfr(hf_gain) # ВЧ-множитель: >1 подчёркивает детали
+        # float() — чтобы принимать numpy-числа (np.int64/np.float32)
+        lf_gain = float(lf_gain)
+        hf_gain = float(hf_gain)
+        if not (np.isfinite(lf_gain) and np.isfinite(hf_gain)):
+            raise ValueError(
+                f"lf_gain={lf_gain}, hf_gain={hf_gain}: "
+                f"ожидаются конечные числа"
+            )
+        # множитель НЧ-части: <1 ослабляет свет
+        self._lf_gain = mpfr(lf_gain)
+        # ВЧ-множитель: >1 подчёркивает детали
+        self._hf_gain = mpfr(hf_gain)
 
         # Параметры частотной сетки
         self._filter_params = {
             "d0": d0,  # Частота среза в пикселях
             "order": order, # Крутизна среза АЧХ
-            "ripple_db": ripple_db,  # Неравномерность АЧХ Чеб-1 в пол.попус.
+            "ripple": ripple,  # Неравномерность АЧХ Чеб-1 в пол.пропус.
         }
 
         # Суммарная АЧХ (для оптимизации)
@@ -420,11 +609,13 @@ class homomorphic_filter:
         self._lp_cache_f64: dict = {}
         # Быстрый тракт float64 (БПФ numpy); по умолчанию MPFR
         self._use_float64 = bool(use_float64)
+        # Базис частотного преобразования: "fft" (по умолчанию) или "dct"
+        self._transform = transform
 
     def _lifted_pixels(self, image, mpfr_in: bool, n: int, m: int):
         # Пикселы, которые _logarithm поднимет до MIN_VALUE перед log2.
         # Подъём только неположительных (v <= 0) — единственных значений,
-        # непригодных для log2; На выходе поднятые пикселы обнуляются.
+        # непригодных для log2; на выходе поднятые пикселы обнуляются.
         if mpfr_in:
             return [(i, j) for i, row in enumerate(image)
                     for j, v in enumerate(row) if v <= 0]
@@ -457,15 +648,16 @@ class homomorphic_filter:
         return hf_gain, lf_gain - hf_gain, lf
 
     def _get_lp_matrix(self, size: tuple, use_float64: bool = False):
-        # Матрица ФНЧ семьи H(u,v) с кэшем по размеру спектра;
+        # Матрица ФНЧ семьи H(u,v) с кэшем по размеру спектра и базису;
         # use_float64=True — векторная float64-матрица (отдельный кэш)
         cache = self._lp_cache_f64 if use_float64 else self._lp_cache
-        lp_matrix = cache.get(size)
+        key = (size, self._transform)
+        lp_matrix = cache.get(key)
         if lp_matrix is None:
             lp_matrix = filtration.get_filter(
                 self._lp_name, size[0], size[1], use_float64=use_float64,
-                **self._filter_params)
-            cache[size] = lp_matrix
+                grid=self._transform, **self._filter_params)
+            cache[key] = lp_matrix
         return lp_matrix
 
     def _get_response(self, size: tuple, verbose: bool) -> tuple:
@@ -473,9 +665,11 @@ class homomorphic_filter:
         # для тестов
         if self._response_size != size or self._response is None:
             lf_matrix = filtration.get_filter(
-                self._lf_filter, *size, **self._filter_params)
+                self._lf_filter, *size, grid=self._transform,
+                **self._filter_params)
             hf_matrix = filtration.get_filter(
-                self._hf_filter, *size, **self._filter_params)
+                self._hf_filter, *size, grid=self._transform,
+                **self._filter_params)
             lf_gain, hf_gain = self._lf_gain, self._hf_gain
             self._response = [
                 [lf * lf_gain + hf * hf_gain for lf, hf in zip(l_row, h_row)]
@@ -486,8 +680,10 @@ class homomorphic_filter:
         if verbose and self._response_parts is None:
             self._response_parts = (
                 filtration.get_filter(self._lf_filter, *size,
+                                      grid=self._transform,
                                       **self._filter_params),
                 filtration.get_filter(self._hf_filter, *size,
+                                      grid=self._transform,
                                       **self._filter_params),
             )
         return self._response_parts, self._response
@@ -632,7 +828,7 @@ class homomorphic_filter:
     def _log_domain(self, image, pad, window, report, need_lp):
         """
         Общие стадии гомоморфного тракта до объединения: log2 → окно →
-        дополнение до степени двойки → прямое БПФ → ОБПФ(S·LP).
+        дополнение до степени двойки → прямое БПФ/ДКП → ОБПФ/ОДКП(S·LP).
 
         Возвращает (log_data, windowed, a, lifted, window_matrix,
         mpfr_in, n, m), где
@@ -645,9 +841,14 @@ class homomorphic_filter:
             window_matrix — матрица окна либо None.
 
         При use_float64=True данные — numpy-массивы float64, БПФ —
-        np.fft.fft2/ifft2 (pocketfft, любые размеры), mpfr_in = False.
+        np.fft.fft2/ifft2 (pocketfft, любые размеры), ДКП — по схеме
+        Махоула через np.fft.fft длины 2n (тоже любые размеры),
+        mpfr_in = False.
+
+        Базис задаётся self._transform: "fft" (по умолчанию) или "dct".
         """
         use_float64 = self._use_float64
+        is_dct = self._transform == "dct"
         if use_float64:
             if _is_mpfr_matrix(image):
                 raise ValueError(
@@ -708,22 +909,22 @@ class homomorphic_filter:
             else:
                 padded = windowed
                 if not use_float64 and (
-                    (n & (n - 1)) != 0 or (m & (m - 1)) != 0
+                    not _is_power_of_two(n) or not _is_power_of_two(m)
                 ):
+                    method = "прямое ДПФ" if not is_dct else "наивное ДКП"
                     warnings.warn(
-                        "pad=None в MPFR-тракте на размере не-степени "
-                        "двойки использует прямое ДПФ O(n²) и может "
-                        "работать долго; используйте "
-                        "pad='reflect' или use_float64=True",
+                        f"pad=None в MPFR-тракте на размере не-степени "
+                        f"двойки использует {method} O(n²) и может "
+                        f"работать долго; используйте "
+                        f"pad='reflect' или use_float64=True",
                         UserWarning,
                         stacklevel=2,
                     )
-            # 2. Прямое БПФ
-            if use_float64:
-                spectrum = np.fft.fft2(padded)
-            else:
-                spectrum = _fft_2d(padded, inverse=False)
-            report("FFT", spectrum)
+            # 2. Прямое БПФ или ДКП
+            spectrum = _transform_2d(padded, inverse=False,
+                                     use_float64=use_float64,
+                                     transform=self._transform)
+            report("DCT" if is_dct else "FFT", spectrum)
             # 3. Обработка спектра
             size = (padded.shape if use_float64
                     else (len(padded), len(padded[0])))
@@ -731,17 +932,17 @@ class homomorphic_filter:
             report(f"AFC LPF '{self._lp_name}'", lp)
             spectrum = _mul_rows(spectrum, lp)
             report("S·LPF", spectrum)
-            # 4. Обратное БПФ через ФНЧ
-            if use_float64:
-                a = np.fft.ifft2(spectrum)
-            else:
-                a = _fft_2d(spectrum, inverse=True)
-            report("inverse FFT (LPF)", a)
+            # 4. Обратное БПФ или ДКП через ФНЧ
+            a = _transform_2d(spectrum, inverse=True,
+                              use_float64=use_float64,
+                              transform=self._transform)
+            report("inverse DCT (LPF)" if is_dct
+                   else "inverse FFT (LPF)", a)
             # Анти-дополнение до степени двойки
             a = _crop(a, n, m)
             report("opposite padding", a)
         else:
-            report("constant response: FFT skipped", windowed)
+            report("constant response: transform skipped", windowed)
 
         return (log_data, windowed, a, lifted, window_matrix, mpfr_in, n, m)
 
@@ -784,8 +985,10 @@ class homomorphic_filter:
             else:
                 with np.errstate(over="ignore", invalid="ignore"):
                     rounded = np.floor(y + 0.5)
-                # IEEE 754: NaN -> 0, переполнение -> насыщение int64
-                limit = float(np.iinfo(np.int64).max)
+                # IEEE 754: NaN -> 0, переполнение -> насыщение int64.
+                # float(int64.max) округляется до 2^63 и при astype даёт
+                # -2^63, поэтому берём ближайшее представимое снизу.
+                limit = np.nextafter(float(np.iinfo(np.int64).max), 0.0)
                 rounded = np.nan_to_num(rounded, nan=0.0, posinf=limit,
                                         neginf=0.0)
                 result = np.clip(rounded, 0.0, limit).astype(np.int64)
@@ -835,9 +1038,10 @@ class homomorphic_filter:
             return out
         arr = np.asarray(image, dtype=np.float64)
         # неположительные пикселы поднимаются до MIN_VALUE (1.0):
-        # log2(1) = 0; на выходе они обнуляются в _compensate
+        # log2(1) = 0; на выходе они обнуляются в _compensate.
+        # Дробные в (0, MIN_VALUE) не трогаются (как в float64-тракте)
         if (arr <= 0).any():
-            arr = np.maximum(arr, MIN_VALUE)
+            arr = np.where(arr <= 0, MIN_VALUE, arr)
 
         cache: dict = {}
         rows = arr.tolist()
